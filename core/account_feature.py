@@ -6,6 +6,7 @@ from collections.abc import Callable
 from datetime import datetime
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain
@@ -26,7 +27,16 @@ from .signin_summary import (
     build_signin_summary,
     build_user_summary_record,
 )
-from .utils import convert_to_query_bytes, decrypt_data, encrypt_data, send_msg
+from .utils import (
+    binding_lock,
+    commit_sign_results,
+    convert_to_query_bytes,
+    decrypt_data,
+    encrypt_data,
+    find_binding_record,
+    send_msg,
+    snapshot_sign_records,
+)
 
 if TYPE_CHECKING:
     # 避免循环导入导致的类型检查问题，实际运行时 AccountFeatureBase 会被正确替换为 MarvelousSnailPluginBase
@@ -314,17 +324,6 @@ class AccountFeatureMixin(AccountFeatureBase):
                     gift_prefix = "✅" if gift_summary["success_count"] > 0 else "ℹ️"
                     encrypted_account = self._encrypt_data(account)
                     encrypted_role_id = self._encrypt_data(selected_role_id)
-                    user_data = self._load_user_data(sender_id) or {
-                        "num": 0,
-                        "users": [],
-                    }
-                    users = (
-                        user_data.get("users", [])
-                        if isinstance(user_data, dict)
-                        else []
-                    )
-                    if not isinstance(users, list):
-                        users = []
                     user_record = {
                         "account": encrypted_account,
                         "role_id": encrypted_role_id,
@@ -335,10 +334,7 @@ class AccountFeatureMixin(AccountFeatureBase):
                         ),
                     }
                     self._set_bound_game_id(user_record, selected_game_id)
-                    users.append(user_record)
-                    if not self._save_user_data(
-                        sender_id, {"num": len(users), "users": users}
-                    ):
+                    if not self._append_user_record(sender_id, user_record):
                         await event.send(
                             event.plain_result(
                                 "❌ 游戏侧已完成绑定，但本地保存失败。"
@@ -416,10 +412,6 @@ class AccountFeatureMixin(AccountFeatureBase):
         }
 
         sender_id = event.get_sender_id().replace("/", "_")
-        user_data = self._load_user_data(sender_id) or {"num": 0, "users": []}
-        users = user_data.get("users", []) if isinstance(user_data, dict) else []
-        if not isinstance(users, list):
-            users = []
 
         total_uid_count = 0
         success_count = 0
@@ -567,8 +559,6 @@ class AccountFeatureMixin(AccountFeatureBase):
                         ),
                     }
                     self._set_bound_game_id(user_record, selected_game_id)
-                    users.append(user_record)
-
                     # 每条成功即落盘：整批结束才写一次的话，中途异常或插件重载
                     # 会让已经提示“绑定成功”的角色在本地零记录。
                     if not self._append_user_record(sender_id, user_record):
@@ -654,17 +644,9 @@ class AccountFeatureMixin(AccountFeatureBase):
         """
         user_id = event.get_sender_id().replace("/", "_")
         user_file = self._get_user_file(user_id)
-        if not user_file.exists():
-            await event.send(event.plain_result("❌ 未找到绑定数据"))
-            return
-
-        try:
-            with user_file.open("r", encoding="utf-8") as handle:
-                user_data = json.load(handle)
-        except Exception as e:
-            logger.error(f"读取用户 {user_id} 的绑定数据失败: {e}")
-            await event.send(event.plain_result("❌ 读取数据失败，请稍后重试"))
-            return
+        with binding_lock:
+            revision = self._user_file_revision(user_id)
+            user_data = self._load_user_data(user_id)
 
         users = user_data.get("users", []) if isinstance(user_data, dict) else []
         if not isinstance(users, list) or not users:
@@ -681,7 +663,7 @@ class AccountFeatureMixin(AccountFeatureBase):
 
         @session_waiter(timeout=20)
         async def delete_waiter(controller: SessionController, event: AstrMessageEvent):
-            nonlocal message_id, users, user_id
+            nonlocal message_id
             now_user_id = event.get_sender_id().replace("/", "_")
             if now_user_id != user_id:
                 return
@@ -701,21 +683,35 @@ class AccountFeatureMixin(AccountFeatureBase):
                 select_index = int(parts[0])
                 if select_index < 1 or select_index > len(users):
                     return
-                del users[select_index - 1]
-                if users:
-                    if not self._save_user_data(
-                        user_id, {"num": len(users), "users": users}
-                    ):
-                        logger.error(f"用户 {user_id} 保存删除结果失败")
-                        await event.send(
-                            event.plain_result("❌ 保存删除结果失败，请联系管理员")
+                selected = users[select_index - 1]
+                with binding_lock:
+                    latest = self._load_user_data(user_id)
+                    current = latest.get("users", []) if latest is not None else []
+                    index = None
+                    if isinstance(current, list) and find_binding_record(
+                        users, selected, same_revision=True
+                    ) is not None:
+                        index = find_binding_record(
+                            current,
+                            selected,
+                            same_revision=revision is not None
+                            and self._user_file_revision(user_id) == revision,
                         )
-                        controller.stop()
-                        return
-                else:
-                    user_file.unlink(missing_ok=True)
-                logger.info(f"用户 {user_id} 已删除一个绑定角色，剩余 {len(users)} 个")
-                await event.send(event.plain_result("✅ 账号删除成功"))
+                    if index is None:
+                        message = "❌ 绑定记录已变更，请重新发起注销"
+                    else:
+                        current.pop(index)
+                        latest["num"] = len(current)
+                        if not current:
+                            user_file.unlink(missing_ok=True)
+                            saved = True
+                        else:
+                            saved = self._save_user_data(user_id, latest)
+                        message = (
+                            "✅ 账号删除成功" if saved
+                            else "❌ 保存删除结果失败，请联系管理员"
+                        )
+                await event.send(event.plain_result(message))
                 controller.stop()
                 return
 
@@ -817,21 +813,53 @@ class AccountFeatureMixin(AccountFeatureBase):
         Returns:
             None
         """
-        help_text = (
-            "【最强蜗牛插件帮助】\n"
-            "绑定账号 <手机号> (例:/绑定账号 1234567890)\n"
-            "签到 (处理当前 QQ 的绑定与首次签到)\n"
-            "最强蜗牛 批量绑定 (需引用JSON模板文件)\n"
-            "查询绑定\n"
-            "注销绑定\n"
-            "定时签到推送 开启|关闭\n"
-            "定时签到进度\n"
-            "最强蜗牛 搜索攻略 <关键词>\n"
-            "最强蜗牛 特工逃犯 <名称>\n"
-            "最强蜗牛 攻略推送 开启|关闭\n"
-            "账号统计"
-        )
-        yield event.plain_result(help_text)
+        binding_help = "官服、渠道服绑定：请向管理员获取绑定网页地址。"
+        binding_url = str(self.config.get("web_portal_binding_url", "") or "").strip()
+        try:
+            parsed_url = urlsplit(binding_url)
+            if (
+                parsed_url.scheme in {"http", "https"}
+                and parsed_url.hostname
+                and parsed_url.username is None
+                and parsed_url.password is None
+                and not any(character.isspace() for character in binding_url)
+            ):
+                binding_help = f"官服、渠道服绑定：{binding_url}"
+        except ValueError:
+            pass
+        lines = [
+            "【最强蜗牛群聊帮助】",
+            binding_help,
+            "按网页提示提交自己的角色资料，手机号和角色 ID 请在网页填写。",
+            "",
+            "签到 — 用绑定时的 QQ 发这条，处理自己的绑定并签到。网页已显示签到成功就不用重发。",
+            "查询绑定 — 查看自己的已绑定角色和签到状态，结果会显示在当前会话。",
+            "注销绑定 — 只解绑自己的角色，按提示选编号，也可以回复「取消」。",
+            "定时签到进度 — 查看全量任务的进度汇总。",
+            "账号统计 — 查看总用户数和总绑定数。",
+            "最强蜗牛 特工逃犯 <名字> — 查询逃犯选项和奖励。",
+            "",
+        ]
+        if self._is_strategy_service_enabled():
+            lines.extend(
+                [
+                    "最强蜗牛 搜索攻略 <关键词> — 搜索已收录的攻略。",
+                    "密令 — 想看当前有效的列表，可以直接问机器人。",
+                ]
+            )
+        else:
+            lines.append("攻略和密令暂未开放，恢复时间未定。")
+        if event.is_admin():
+            lines.extend(
+                [
+                    "",
+                    "攻略管理员指令（群聊、私聊均可）：",
+                    "最强蜗牛 作者列表 [名称]、作者添加 <公开链接>、作者删除 <作者名>",
+                    "最强蜗牛 攻略同步 [作者名]、攻略解绑 <作者名> <公开合集链接>",
+                    "最强蜗牛 攻略推送列表 — 群聊只显示目标数量和当前会话状态。",
+                ]
+            )
+        yield event.plain_result("\n".join(lines))
 
     async def auto_sign_in(self):
         """Run the full sign-in job while preventing overlapping executions.
@@ -950,8 +978,9 @@ class AccountFeatureMixin(AccountFeatureBase):
                             )
                         )
                         continue
-                    user_revision = self._user_file_revision(user_id)
-                    users = self._load_task_users(user_file, user_id, "定时签到")
+                    with binding_lock:
+                        user_revision = self._user_file_revision(user_id)
+                        users = self._load_task_users(user_file, user_id, "定时签到")
                     if users is None:
                         failed_user_count += 1
                         record = build_role_summary_record(
@@ -969,14 +998,19 @@ class AccountFeatureMixin(AccountFeatureBase):
                         )
                         continue
 
+                    originals = snapshot_sign_records(users, users)
+
                     def handle_invalid_role(user: dict[str, Any]) -> None:
-                        self._set_user_sign_status(
-                            user, "invalid", "角色绑定数据已损坏"
-                        )
-                        writer_data.append(user)
+                        info = "未知角色"
+                        if isinstance(user, dict):
+                            self._set_user_sign_status(
+                                user, "invalid", "角色绑定数据已损坏"
+                            )
+                            writer_data.append(user)
+                            info = user.get("info", info)
                         record = build_role_summary_record(
                             user_id,
-                            user.get("info", "未知角色"),
+                            info,
                             "invalid",
                             "角色绑定数据已损坏",
                         )
@@ -1254,12 +1288,9 @@ class AccountFeatureMixin(AccountFeatureBase):
                         )
                     )
                     continue
-                writer = {"num": 0, "users": writer_data}
-                writer["num"] = len(writer_data)
                 try:
-                    if not self._save_user_data_snapshot(
-                        user_id, user_revision, writer_data
-                    ):
+                    results = [(originals[id(user)], user) for user in writer_data if id(user) in originals]
+                    if not commit_sign_results(self, user_id, user_revision, results):
                         raise RuntimeError("写入用户数据失败")
                 except Exception as e:
                     logger.error(f"写回用户 {user_id} 的签到数据失败: {e}")

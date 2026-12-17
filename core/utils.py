@@ -3,12 +3,14 @@ import base64
 import json
 import os
 import tempfile
+import threading
 import urllib.parse
-from collections.abc import Callable
 from datetime import datetime
-from functools import lru_cache
+from copy import deepcopy
+from functools import lru_cache, wraps
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 from cryptography.fernet import Fernet
 from cryptography.hazmat.primitives import hashes
@@ -65,64 +67,102 @@ def atomic_write_json(
         temp_path.unlink(missing_ok=True)
 
 
-def merge_signed_users(
-    current_users: list[Any],
-    signed_users: list[dict[str, Any]],
-    identity_of: Callable[[dict[str, Any]], tuple[str, str, str] | None],
-) -> list[dict[str, Any]]:
-    """Merge one sign-in pass onto the latest on-disk binding list.
+binding_lock = threading.RLock()
 
-    A full sign-in pass loads a snapshot, spends minutes on network work and only
-    then persists sign results. Writing that snapshot back verbatim would
-    resurrect roles deleted in the meantime and drop bindings added after the
-    snapshot. This keeps deletions, keeps additions, and copies only the fields
-    the pass is authoritative for.
 
-    Args:
-        current_users: Binding records loaded from disk right before writing.
-        signed_users: Binding records produced by the finished sign-in pass.
-        identity_of: Returns the (account, game_id, role_id) identity of a record,
-            or None when the record cannot be identified.
+def read_binding_document(path: Path) -> dict[str, Any] | None:
+    try:
+        with path.open(encoding="utf-8") as handle:
+            data = json.load(handle)
+    except FileNotFoundError:
+        return None
+    except (OSError, ValueError) as exc:
+        raise RuntimeError("读取本地绑定数据失败") from exc
+    if not isinstance(data, dict) or not isinstance(data.get("users", []), list):
+        raise ValueError("本地绑定角色列表格式异常")
+    return data
 
-    Returns:
-        Merged record list, ordered like the finished pass with additions last.
-    """
-    current_by_identity: dict[tuple[str, str, str], dict[str, Any]] = {}
-    unidentified: list[dict[str, Any]] = []
-    for record in current_users:
-        if not isinstance(record, dict):
+
+def binding_transaction(method):
+    """Serialize synchronous binding read/modify/write operations."""
+    @wraps(method)
+    def locked(*args, **kwargs):
+        with binding_lock:
+            return method(*args, **kwargs)
+
+    return locked
+
+
+def find_binding_record(users, original, *, same_revision):
+    """Find one binding incarnation, or an unchanged legacy record."""
+    is_channel = (
+        isinstance(original, dict)
+        and str(original.get("binding_type", "")).strip().lower() == "channel"
+    )
+    required = ("platform", "role_id", "role_name") if is_channel else ("account", "role_id")
+    if isinstance(original, dict) and all(
+        isinstance(original.get(field), str) and original[field] for field in required
+    ):
+        # Compare stored tokens so a new encryption of the same role is a new binding.
+        fields = ("account", "role_id", "app_id", "binding_type", "platform", "role_name")
+        game_id = str(original.get("game_id", "39"))
+        matches = [
+            index for index, user in enumerate(users)
+            if isinstance(user, dict)
+            and str(user.get("game_id", "39")) == game_id
+            and all(user.get(field) == original.get(field) for field in fields)
+        ]
+    elif same_revision:
+        matches = [index for index, user in enumerate(users) if user == original]
+    else:
+        return None
+    return matches[0] if len(matches) == 1 else None
+
+
+def snapshot_sign_records(users, targets):
+    return {
+        id(user): deepcopy(user)
+        for user in targets
+        if isinstance(user, dict)
+        and find_binding_record(users, user, same_revision=True) is not None
+    }
+
+
+@binding_transaction
+def commit_sign_results(plugin, user_id, revision, results):
+    """Apply only fields produced by this pass to matching live bindings."""
+    data = read_binding_document(plugin._get_user_file(user_id))
+    if data is None:
+        return True
+    users = data.get("users", [])
+    if not isinstance(users, list):
+        return False
+    same_revision = revision is not None and plugin._user_file_revision(user_id) == revision
+    changed = False
+    for original, signed in results:
+        index = find_binding_record(users, original, same_revision=same_revision)
+        if index is None:
             continue
-        identity = identity_of(record)
-        if identity is None:
-            unidentified.append(record)
-        else:
-            current_by_identity[identity] = record
-
-    merged: list[dict[str, Any]] = []
-    applied: set[tuple[str, str, str]] = set()
-    for update in signed_users:
-        identity = identity_of(update)
-        target = current_by_identity.get(identity) if identity is not None else None
-        if target is None:
-            # Deleted while the pass was running: do not write it back.
+        target = users[index]
+        if target.get("sign_status") != original.get("sign_status"):
             continue
-        sign_status = update.get("sign_status")
-        if isinstance(sign_status, dict):
-            target["sign_status"] = sign_status
-        info = str(update.get("info") or "").strip()
-        if info:
-            target["info"] = info
-        if update.get("game_id") is not None:
-            target["game_id"] = update["game_id"]
-        merged.append(target)
-        applied.add(identity)
-
-    for identity, record in current_by_identity.items():
-        if identity not in applied:
-            # Bound after the pass started: keep it untouched.
-            merged.append(record)
-    merged.extend(unidentified)
-    return merged
+        status = signed.get("sign_status")
+        if not isinstance(status, dict):
+            continue
+        # Two equivalent outcomes can have the same second-resolution timestamp.
+        previous = target.get("sign_status")
+        target["sign_status"] = {
+            **(previous if isinstance(previous, dict) else {}),
+            **status,
+            "_write_id": uuid4().hex,
+        }
+        for field in ("info", "game_id"):
+            if field in signed and signed[field] != original.get(field) and (
+                target.get(field) == original.get(field)
+            ):
+                target[field] = signed[field]
+        changed = True
+    return not changed or plugin._save_user_data(user_id, data)
 
 
 def cron_to_human(cron: str) -> str:
@@ -284,7 +324,7 @@ def convert_to_query_bytes(data, account, page_id=1):
     """将输入字典转换为类似示例的 URL 查询字节串
     Args:
         data: 原始数据字典
-        account: 外部传入的手机号（示例中固定为 "1234567890"）
+        account: 外部传入的手机号
         page_id: 固定页号，默认为 1
     Returns:
         bytes 类型的查询字符串

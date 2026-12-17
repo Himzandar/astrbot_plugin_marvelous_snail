@@ -1,9 +1,6 @@
 import re
 
-import aiohttp
 from lxml import etree  # type: ignore
-
-REQUEST_TIMEOUT = aiohttp.ClientTimeout(total=30, connect=10)
 
 # 密令只允许短的中文/字母/数字，避免把相邻的说明文字当成密令推送出去。
 # 这里宁可从紧：取不到合法密令时按“未找到密令”处理，比把噪声文本群发出去安全。
@@ -100,46 +97,28 @@ def extract_code(spans: list[str]) -> tuple[str, bool]:
     return "", False
 
 
-async def parse_code(exporter_api_url, url: str) -> dict:
-    """解析密令
-    Args:
-        exporter_api_url: 导出接口的基础URL
-        url: 包含密令的URL
-    Returns:
-        dict: 包含解析结果的字典，格式如下：
-        {
-            "msg": "解析成功" 或 错误信息,
-            "code": "解析到的密令，如果解析失败则为空字符串",
-            "share": True 或 False，表示是否需要分享查看额外密令
-        }
-    """
-    ret = {"msg": "", "code": "", "share": False}
-    # 获取url的html
-    async with aiohttp.ClientSession(timeout=REQUEST_TIMEOUT) as session:
-        params = {"url": url, "format": "html"}
-        try:
-            async with session.get(
-                f"{exporter_api_url}/api/public/v1/download",
-                params=params,
-            ) as resp:
-                if resp.status != 200:
-                    ret["msg"] = f"解析密令接口返回 HTTP {resp.status}"
-                    return ret
-                try:
-                    data = await resp.text()
-                    tree = etree.HTML(data)
-                    spans = tree.xpath("//span/text()")
-                    code, share = extract_code(spans)
-                    if code:
-                        ret["msg"] = "解析成功"
-                        ret["code"] = code
-                        ret["share"] = share
-                        return ret
-                except Exception as e:
-                    ret["msg"] = f"解析密令失败: {e}"
-                    return ret
-        except Exception as e:
-            ret["msg"] = f"请求解析密令接口失败: {e}"
-            return ret
-    ret["msg"] = "未找到密令"
-    return ret
+def is_valid_public_code(value: str) -> bool:
+    return _is_valid_code(value)
+
+
+def extract_public_code(html: str) -> tuple[str, bool]:
+    tree = etree.HTML(html)
+    if tree is None:
+        return "", False
+    body = tree.xpath("//*[@id='js_content']")
+    if not body:
+        return "", False
+    spans = body[0].xpath(".//*[self::span or self::strong or self::em or self::b or self::section][not(ancestor::script) and not(ancestor::style)]")
+    original = body[0].xpath(".//span[not(ancestor::script) and not(ancestor::style)]/text()")
+    code, share = extract_code(original)
+    if code:
+        return code, share
+    red = re.compile(r"(?:^|;)\s*color\s*:\s*(?:red|#(?:f00|ff0000|e60000|ff4c41)|rgb\(\s*(?:255\s*,\s*0\s*,\s*0|255\s*,\s*76\s*,\s*65|230\s*,\s*0\s*,\s*0)\s*\))\s*(?:;|$)", re.I)
+    for index, span in enumerate(spans):
+        notice = "".join(span.itertext())
+        if "红字" in notice and "密令" in notice and "上面" in notice:
+            for candidate in reversed(spans[max(0, index - 12):index]):
+                value = "".join(candidate.itertext()).strip()
+                if red.search(candidate.get("style", "")) and _is_valid_code(value):
+                    return value, "分享" in notice
+    return "", False

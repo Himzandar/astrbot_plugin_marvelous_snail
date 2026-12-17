@@ -1,17 +1,16 @@
 import asyncio
 import json
-import random
 import time
 from typing import TYPE_CHECKING, Any
-
-import aiohttp
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain
 from astrbot.core.platform import MessageType as PlatformMessageType
 from astrbot.core.utils.session_waiter import SessionController, session_waiter
 
-from .code import parse_code
+from .code import extract_public_code, is_valid_public_code
+from .public_strategy import PublicStrategyMixin, SOURCE_KEY
+from .public_wechat import PublicPageError, parse_target
 from .strategy_settings import is_strategy_service_enabled
 from .utils import atomic_write_json
 
@@ -24,14 +23,8 @@ else:
         pass
 
 
-class StrategyFeatureMixin(StrategyFeatureBase):
+class StrategyFeatureMixin(PublicStrategyMixin, StrategyFeatureBase):
     """最强蜗牛攻略功能类，提供了与攻略相关的核心功能实现，包括获取最新文章、发送更新通知、搜索和选择攻略等。"""
-
-    STRATEGY_SYNC_WINDOW_SECONDS = 7 * 24 * 60 * 60
-    STRATEGY_MAX_PAGES = 10
-    STRATEGY_MAX_ARTICLES = 200
-    STRATEGY_PUSHED_AIDS_KEEP = 50
-    HTTP_TIMEOUT = aiohttp.ClientTimeout(total=30, connect=10)
 
     @staticmethod
     def _get_article_key(article: dict[str, Any]) -> str:
@@ -68,12 +61,7 @@ class StrategyFeatureMixin(StrategyFeatureBase):
         Returns:
             str: 面向用户的提示文案。
         """
-        return (
-            "⏸ 攻略服务已暂停\n"
-            "数据源（wechat-article-exporter）当前不可用，"
-            "作者管理、搜索攻略、攻略推送与更新任务已统一关闭。\n"
-            "如需恢复，请管理员在管理页「攻略服务」中重新开启。"
-        )
+        return "⏸ 攻略暂未开放，恢复时间未定。"
 
     async def _pause_if_strategy_disabled(self, event: AstrMessageEvent) -> bool:
         """攻略服务关闭时统一拦截攻略相关指令。
@@ -88,39 +76,6 @@ class StrategyFeatureMixin(StrategyFeatureBase):
         await event.send(event.plain_result(self._strategy_paused_message()))
         event.stop_event()
         return True
-
-    @staticmethod
-    def _get_strategy_article_time(article: dict[str, Any]) -> int | None:
-        """获取攻略文章的时间戳，优先使用 update_time 字段，如果没有则使用 create_time 字段。
-        Args:
-            article: 文章信息字典，包含 update_time 和 create_time 字段。
-        Returns:
-            int | None: 返回文章的时间戳，如果无法获取则返回 None。
-        """
-        article_time = article.get("update_time", "") or article.get("create_time", "")
-        try:
-            timestamp = int(article_time)
-        except (TypeError, ValueError):
-            return None
-        if timestamp > 10_000_000_000:
-            timestamp //= 1000
-        return timestamp
-
-    @staticmethod
-    def _friend_message_only_error(
-        event: AstrMessageEvent,
-        command_text: str,
-    ) -> str | None:
-        """检查消息是否来自私聊，如果不是则返回错误提示文本。
-        Args:
-            event: 消息事件对象。
-            command_text: 命令文本。
-        Returns:
-            str | None: 如果消息不是来自私聊，返回错误提示文本，否则返回 None。
-        """
-        if event.get_message_type() == PlatformMessageType.FRIEND_MESSAGE:
-            return None
-        return f"⚠️ 该指令仅限私聊使用。\n请私聊发送“{command_text}”。"
 
     async def _notify_strategy_article_update(
         self,
@@ -138,9 +93,13 @@ class StrategyFeatureMixin(StrategyFeatureBase):
         title = str(article.get("title", ""))
         digest = str(article.get("digest", ""))
         link = str(article.get("link", ""))
-        sent = await self._send_message(
+        data = self.read_file("push_datas", "strategy.json") or {}
+        has_targets = bool(data.get("datas"))
+        sent = not has_targets or await self._send_message(
             f"作者: {name}\n文章标题: {title}\n文章简介: {digest}\n链接: {link}"
         )
+        if not sent:
+            return False
         if name != "最强蜗牛":
             return sent
 
@@ -152,411 +111,26 @@ class StrategyFeatureMixin(StrategyFeatureBase):
         send_txt = f"密令:{code}"
         if code_info.get("share") and digest:
             send_txt += f"\n{digest}"
-            self.write_codes(digest.split("密令：")[-1])
-        return await self._send_message(send_txt) and sent
-
-    async def search_public_account_impl(
-        self, event: AstrMessageEvent, keyword: str = "最强蜗牛", size: int = 5
-    ):
-        """搜索公众号作者实现函数，支持搜索“最强蜗牛”公众号作者并返回结果列表。
-        Args:
-            event: 消息事件对象。
-            keyword: 搜索关键词，默认为“最强蜗牛”。
-            size: 返回结果数量，默认为 5。
-        Returns:
-            异步生成器，返回搜索结果。
-        """
-        if error_text := self._friend_message_only_error(event, "最强蜗牛 作者搜索"):
-            yield event.plain_result(error_text)
-            return
-        if not self._check_config():
-            yield event.plain_result("❌ 插件未配置 API 地址或密钥，请联系管理员")
-            return
-
-        if keyword != "最强蜗牛":
-            yield event.plain_result("❌ 目前仅支持搜索“最强蜗牛”公众号作者")
-            return
-
-        size = max(1, min(int(size), 20))
-        sender_key = event.get_sender_id().replace("/", "_")
-        self.authors.pop(sender_key, None)
-        author_choices: dict[int, dict[str, str]] = {}
-        async with aiohttp.ClientSession(timeout=self.HTTP_TIMEOUT) as session:
-            headers = {"X-Auth-Key": self.config.get("exporter_auth_key")}
-            params = {"keyword": keyword, "size": size}
-            try:
-                async with session.get(
-                    f"{self.config.get('exporter_api_url')}/api/public/v1/account",
-                    headers=headers,
-                    params=params,
-                ) as resp:
-                    if resp.status != 200:
-                        logger.warning(
-                            "搜索公众号作者失败，HTTP 状态码: %s", resp.status
-                        )
-                        yield event.plain_result(
-                            f"❌ 搜索失败：接口返回 HTTP {resp.status}"
-                        )
-                        return
-                    try:
-                        data = await resp.json()
-                        if not isinstance(data, dict):
-                            yield event.plain_result("❌ 搜索失败：接口响应格式异常")
-                            return
-                        base_resp = data.get("base_resp")
-                        if (
-                            isinstance(base_resp, dict)
-                            and base_resp.get("err_msg") == "ok"
-                        ):
-                            data_list = data.get("list", [])
-                            if not isinstance(data_list, list):
-                                yield event.plain_result(
-                                    "❌ 搜索失败：作者列表格式异常"
-                                )
-                                return
-                            index = 1
-                            result = "搜索结果:"
-                            authors = await self.get_kv_data("authors", {})
-                            if not isinstance(authors, dict):
-                                logger.warning(
-                                    "authors 存储数据格式异常，已回退为空字典"
-                                )
-                                authors = {}
-                            for item in data_list:
-                                if not isinstance(item, dict):
-                                    continue
-                                name = str(item.get("nickname", "")).strip()
-                                try:
-                                    self._validate_data_name(name, "作者名称")
-                                except ValueError:
-                                    logger.warning("忽略名称包含路径分隔符的作者")
-                                    continue
-                                if not name or name in authors:
-                                    continue
-                                fakeid = str(item.get("fakeid", "")).strip()
-                                if not fakeid:
-                                    continue
-                                result += f"\n{index}: {name}"
-                                author_choices[index] = {
-                                    "name": name,
-                                    "fakeid": fakeid,
-                                }
-                                index += 1
-                            if index == 1:
-                                self.authors.pop(sender_key, None)
-                                yield event.plain_result("❌ 未找到可添加的公众号作者")
-                                return
-                            # Search results are session state and must not leak
-                            # between different administrators.
-                            self.authors[sender_key] = author_choices
-                            yield event.plain_result(result)
-                        else:
-                            err_msg = self._get_base_resp_error(data)
-                            logger.warning("搜索公众号作者失败: %s", err_msg)
-                            yield event.plain_result(f"❌ 搜索失败: {err_msg}")
-                    except (ValueError, KeyError) as e:
-                        logger.error(f"API 响应解析失败: {e}")
-            except Exception as e:
-                logger.error(f"搜索失败: {e}")
-
-    async def add_saved_account_impl(self, event: AstrMessageEvent, index: str):
-        """添加已保存的公众号作者。
-        Args:
-            event: 消息事件对象。
-            index: 作者索引。
-        Returns:
-            异步生成器，返回操作结果。
-        """
-        if error_text := self._friend_message_only_error(event, "最强蜗牛 作者添加"):
-            yield event.plain_result(error_text)
-            return
-        authors = await self.get_kv_data("authors", {})
-        if not isinstance(authors, dict):
-            yield event.plain_result("❌ 作者配置格式异常，请联系管理员检查")
-            return
-        sender_key = event.get_sender_id().replace("/", "_")
-        author_choices = self.authors.get(sender_key, {})
-        if not isinstance(author_choices, dict):
-            yield event.plain_result("❌ 作者搜索结果已失效，请重新搜索")
-            return
-        try:
-            data = author_choices.get(int(index))
-        except (TypeError, ValueError):
-            yield event.plain_result("❌ 无效的索引，请输入数字")
-            return
-        if not data:
-            yield event.plain_result("❌ 无效的索引，请先使用 zqwn 命令搜索公众号作者")
-            return
-        name = data.get("name")
-        fakeid = data.get("fakeid")
-        authors[name] = fakeid  # type: ignore
-        await self.put_kv_data("authors", authors)
-        yield event.plain_result(f"✅ 已添加作者: {name}")
+            extra = digest.split("密令：", 1)[-1].strip()
+            if "密令：" in digest and is_valid_public_code(extra):
+                self.write_codes(extra)
+        return not has_targets or await self._send_message(send_txt)
 
     async def del_saved_account_impl(self, event: AstrMessageEvent, name: str):
-        """删除已保存的公众号作者。
-        Args:
-            event: 消息事件对象。
-            name: 作者名称。
-        Returns:
-            异步生成器，返回操作结果。
-        """
-        if error_text := self._friend_message_only_error(event, "最强蜗牛 作者删除"):
-            yield event.plain_result(error_text)
+        if await self._deny_non_admin(event):
             return
-        authors = await self.get_kv_data("authors", {})
-        articles = await self.get_kv_data("articles", {})
-        if not isinstance(authors, dict):
-            yield event.plain_result("❌ 作者配置格式异常，请联系管理员检查")
-            return
-        if not isinstance(articles, dict):
-            articles = {}
-        if name not in authors:
-            yield event.plain_result(
-                "❌ 无效的名字，请先使用 zqwn_list 命令查看已保存的作者列表"
-            )
-            return
-
-        if name in articles:
-            del articles[name]
-            await self.put_kv_data("articles", articles)
-        del authors[name]
-        await self.put_kv_data("authors", authors)
-        yield event.plain_result(f"✅ 已删除作者: {name}")
-
-    async def list_saved_accounts_impl(self, event: AstrMessageEvent):
-        """列出已保存的公众号作者。
-        Args:
-            event: 消息事件对象。
-        Returns:
-            异步生成器，返回已保存的作者列表。
-        """
-        if error_text := self._friend_message_only_error(event, "最强蜗牛 作者列表"):
-            yield event.plain_result(error_text)
-            return
-        authors = await self.get_kv_data("authors", {})
-        if not isinstance(authors, dict):
-            yield event.plain_result("❌ 作者配置格式异常，请联系管理员检查")
-            return
-        if not authors:
-            yield event.plain_result("❌ 请先使用 zqwn 命令搜索公众号作者")
-            return
-
-        result = "已保存的作者列表:"
-        for name in authors.keys():
-            result += f"\n- {name}"
-
-        yield event.plain_result(result)
-
-    async def _sync_author_articles(
-        self, author: str, fakeid: str
-    ) -> list[dict[str, Any]] | None:
-        """同步作者文章实现函数，获取指定作者的文章列表。
-        Args:
-            author: 作者名称。
-            fakeid: 作者的唯一标识。
-        Returns:
-            list[dict[str, Any]] | None: 返回文章列表，如果同步失败返回 None。
-        """
-        if not self._check_config() or not fakeid:
-            return None
-
-        fetched_articles: list[dict[str, Any]] = []
-        seen_keys: set[str] = set()
-        begin = 0
-        page_size = 20
-        page_index = 0
-        cutoff_time = int(time.time()) - self.STRATEGY_SYNC_WINDOW_SECONDS
-        headers = {"X-Auth-Key": self.config.get("exporter_auth_key")}
-        api_url = self.config.get("exporter_api_url")
-
-        async with aiohttp.ClientSession(timeout=self.HTTP_TIMEOUT) as session:
-            while True:
-                if page_index >= self.STRATEGY_MAX_PAGES:
-                    logger.warning(
-                        f"作者 {author} 翻页达到上限 {self.STRATEGY_MAX_PAGES} 页，已停止同步"
-                    )
-                    break
-                page_index += 1
-                reached_cutoff = False
-                params = {"fakeid": fakeid, "begin": begin, "size": page_size}
-                try:
-                    async with session.get(
-                        f"{api_url}/api/public/v1/article",
-                        headers=headers,
-                        params=params,
-                    ) as resp:
-                        if resp.status != 200:
-                            logger.warning(
-                                f"同步作者 {author} 文章失败，HTTP 状态码: {resp.status}"
-                            )
-                            return None
-
-                        data = await resp.json(content_type=None)
-                except Exception as e:
-                    logger.error(f"同步作者 {author} 文章失败: {e}")
-                    return None
-
-                base_resp = data.get("base_resp") if isinstance(data, dict) else None
-                if not base_resp or base_resp.get("err_msg") != "ok":
-                    err_msg = self._get_base_resp_error(data)
-                    logger.warning("同步 %s 的文章失败: %s", author, err_msg)
-                    return None
-
-                articles = data.get("articles", [])
-                if not isinstance(articles, list) or len(articles) == 0:
-                    break
-
-                page_added = 0
-                for article in articles:
-                    if not isinstance(article, dict):
-                        continue
-                    if article.get("author_name") == "广告":
-                        continue
-                    article_time = self._get_strategy_article_time(article)
-                    if article_time is not None and article_time < cutoff_time:
-                        reached_cutoff = True
-                        continue
-                    article_key = self._get_article_key(article)
-                    if not article_key or article_key in seen_keys:
-                        continue
-                    seen_keys.add(article_key)
-                    fetched_articles.append(article)
-                    page_added += 1
-                    if len(fetched_articles) >= self.STRATEGY_MAX_ARTICLES:
-                        logger.warning(
-                            f"作者 {author} 的文章达到上限 {self.STRATEGY_MAX_ARTICLES} 篇，已停止翻页"
-                        )
-                        reached_cutoff = True
-                        break
-
-                if reached_cutoff:
-                    logger.debug("作者 %s 已同步到一周前文章，停止继续翻页", author)
-                    break
-                if len(articles) < page_size:
-                    break
-                if page_added == 0:
-                    logger.warning(
-                        f"作者 {author} 第 {page_index} 页没有新文章，"
-                        "疑似接口忽略分页参数，已停止翻页"
-                    )
-                    break
-                begin += page_size
-                await asyncio.sleep(random.uniform(1, 3))
-
-        await self.save_strategy(author, fetched_articles, synced_at=int(time.time()))
-        return fetched_articles
-
-    async def get_saved_account(self):
-        """拉取全部作者的最新文章，并推送尚未推送过的文章。
-
-        以 KV 中已有记录为基线：某个作者本轮同步失败时保留其原记录，不会丢失去重
-        信息；只有推送成功的文章才写入 pushed_aids，失败时下一轮继续重试。
-
-        Returns:
-            None
-        """
-        if not self._is_strategy_service_enabled():
-            logger.info("攻略服务已关闭，跳过攻略更新任务")
-            return
-        authors = await self.get_kv_data("authors", {}) or {}
-        if not isinstance(authors, dict) or len(authors) == 0:
-            return
-        old_articles = await self.get_kv_data("articles", {})
-        if not isinstance(old_articles, dict):
-            old_articles = {}
-
-        # 以旧记录为基线：同步失败的作者必须原样保留，不能整表覆盖。
-        new_articles: dict[str, Any] = dict(old_articles)
-        updata_flag = False
-
-        for name, fakeid in authors.items():
-            logger.debug(f"正在获取作者 {name} 的文章列表...")
-            fetched_articles = await self._sync_author_articles(name, fakeid)
-            if fetched_articles is None:
-                logger.warning(f"作者 {name} 本轮同步失败，已保留原有推送记录")
-            else:
-                candidates = [
-                    item
-                    for item in fetched_articles
-                    if isinstance(item, dict)
-                    and item.get("is_deleted") is not True
-                    and item.get("author_name") != "广告"
-                ]
-                candidates.sort(
-                    key=lambda item: self._get_strategy_article_time(item) or 0,
-                    reverse=True,
-                )
-                latest = candidates[0] if candidates else None
-                if latest is None:
-                    logger.debug(f"❌ 作者 {name} 没有可用文章")
-                elif not str(latest.get("link", "")).strip():
-                    logger.warning(f"作者 {name} 的最新文章缺少链接，已跳过推送")
-                else:
-                    state = old_articles.get(name)
-                    state = dict(state) if isinstance(state, dict) else {}
-                    pushed = [str(key) for key in state.get("pushed_aids", []) if key]
-                    legacy_key = f"aid:{state.get('aid')}" if state.get("aid") else ""
-                    if legacy_key and legacy_key not in pushed:
-                        pushed.append(legacy_key)
-                    original_pushed = list(pushed)
-
-                    first_sync = not pushed
-                    pending = [
-                        item
-                        for item in candidates
-                        if self._get_article_key(item) not in pushed
-                    ]
-                    if first_sync:
-                        # 首次接入只推最新一篇，成功后把整个窗口记为已推送，避免刷历史。
-                        pending = pending[:1]
-                    # 按旧到新的顺序推送，保证群里看到的时间线是正序。
-                    pending.reverse()
-
-                    pushed_items: list[dict[str, Any]] = []
-                    for item in pending:
-                        if not await self._notify_strategy_article_update(name, item):
-                            logger.warning(
-                                f"作者 {name} 的文章推送失败，下一轮继续重试: "
-                                f"{item.get('title')}"
-                            )
-                            break
-                        pushed_items.append(item)
-
-                    if first_sync and pushed_items:
-                        pushed = [
-                            self._get_article_key(item) for item in candidates
-                        ] + pushed
-                    else:
-                        for item in pushed_items:
-                            key = self._get_article_key(item)
-                            if key and key not in pushed:
-                                pushed.append(key)
-                    pushed = pushed[-self.STRATEGY_PUSHED_AIDS_KEEP :]
-
-                    # aid/title/link 记录“最后一次推送成功”的文章，而不是最新看到的文章，
-                    # 否则推送失败时会被下一轮误判为已推送。
-                    last_pushed = pushed_items[-1] if pushed_items else {}
-                    new_state = {
-                        "aid": last_pushed.get("aid", state.get("aid")),
-                        "title": last_pushed.get("title", state.get("title")),
-                        "link": last_pushed.get("link", state.get("link")),
-                        "pushed_aids": pushed,
-                    }
-                    if pushed_items or pushed != original_pushed:
-                        updata_flag = True
-                    new_articles[name] = new_state
-
-            base_delay = 6
-            random_factor = random.uniform(-5, 5)
-            delay = max(5, base_delay + random_factor)
-            logger.debug(f"等待 {delay:.2f} 秒后继续获取下一个作者的文章...")
-            await asyncio.sleep(delay)
-
-        if not updata_flag:
-            logger.debug("没有新的文章更新")
-        else:
-            await self.put_kv_data("articles", new_articles)
+        async with self._strategy_lock:
+            authors = await self._guide_dict("authors")
+            if name not in authors:
+                yield event.plain_result("没有找到该已登记作者。")
+                return
+            sources = await self._guide_dict(SOURCE_KEY)
+            if name in sources:
+                sources.pop(name)
+                await self.put_kv_data(SOURCE_KEY, sources)
+            authors.pop(name)
+            await self.put_kv_data("authors", authors)
+        yield event.plain_result(f"已停止跟踪 {name}，保留历史缓存和推送去重记录。")
 
     async def _send_message(self, message: str) -> bool:
         """发送消息给已配置的推送用户。
@@ -593,18 +167,24 @@ class StrategyFeatureMixin(StrategyFeatureBase):
         Returns:
             异步生成器，返回推送用户列表。
         """
-        if error_text := self._friend_message_only_error(
-            event, "最强蜗牛 攻略推送列表"
-        ):
-            yield event.plain_result(error_text)
+        if await self._deny_non_admin(event):
             return
         data = self.read_file("push_datas", "strategy.json")
         if not data:
             yield event.plain_result("❌ 未配置推送用户")
             return
         push_list = data.get("datas", [])
-        if not isinstance(push_list, list):
+        if not isinstance(push_list, list) or any(
+            not isinstance(target, str) for target in push_list
+        ):
             yield event.plain_result("❌ 推送配置格式异常，请联系管理员检查")
+            return
+        if push_list and event.get_message_type() != PlatformMessageType.FRIEND_MESSAGE:
+            state = "已开启" if event.unified_msg_origin in push_list else "未开启"
+            yield event.plain_result(
+                f"已登记 {len(push_list)} 个攻略推送目标，当前会话{state}。"
+                "完整目标标识可在管理员私聊或管理页查看。"
+            )
             return
         if push_list:
             msg = "\n".join(push_list)
@@ -655,64 +235,23 @@ class StrategyFeatureMixin(StrategyFeatureBase):
         action = "开启" if enabled == "开启" else "关闭"
         yield event.plain_result(f"✅ {uid} 已{action}自动推送")
 
-    async def save_strategy(
-        self,
-        authors: str,
-        write_data: Any,
-        *,
-        synced_at: int | None = None,
-    ) -> None:
-        """保存攻略数据。
-        Args:
-            authors: 作者名称。
-            write_data: 要保存的攻略数据。
-            synced_at: 同步时间戳，可选。
-        Returns:
-            None
-        """
-        plugin_data_path = self._get_author_cache_dir()
-        plugin_data_path.mkdir(parents=True, exist_ok=True)
-        authors_file = self._get_author_cache_file(authors)
-
-        incoming_articles = []
-        if isinstance(write_data, dict):
-            incoming_articles = [write_data]
-        elif isinstance(write_data, list):
-            incoming_articles = [item for item in write_data if isinstance(item, dict)]
-
-        if not incoming_articles and not authors_file.exists() and synced_at is None:
-            logger.warning("作者 %s 没有可写入的文章数据", authors)
-            return
-
-        existing_articles: list[dict[str, Any]] = []
-        if authors_file.exists():
-            try:
-                with authors_file.open("r", encoding="utf-8") as f:
-                    data = json.load(f)
-                    if not isinstance(data, dict):
-                        logger.warning("%s 数据格式异常，已重建文件", authors_file)
-                        data = {}
-                    articles = data.get("articles", [])
-                    if not isinstance(articles, list):
-                        logger.warning(
-                            "%s articles 字段格式异常，已重建列表", authors_file
-                        )
-                        articles = []
-                    existing_articles = articles
-            except Exception as e:
-                logger.error(f"读取 {authors}.json 失败，使用回退数据继续写入: {e}")
-        merged_articles = self._merge_author_articles(
-            existing_articles, incoming_articles
-        )
-        data = {
-            "synced_at": synced_at if synced_at is not None else int(time.time()),
-            "num": len(merged_articles),
-            "articles": merged_articles,
-        }
-        try:
-            atomic_write_json(authors_file, data)
-        except Exception as e:
-            logger.error(f"写入 {authors}.json 失败: {e}")
+    async def save_strategy(self, author, data, *, synced_at=None, manual=False):
+        """Atomically update the existing article cache. A corrupt cache is left for recovery."""
+        file = self._get_author_cache_file(author)
+        existing = {}
+        if file.exists():
+            existing = json.loads(file.read_text(encoding="utf-8"))
+            if not isinstance(existing, dict) or not isinstance(existing.get("articles"), list):
+                raise ValueError("原攻略缓存格式异常，已保留且未覆盖。")
+        incoming = [data] if isinstance(data, dict) else data
+        articles = self._merge_author_articles(existing.get("articles", []), incoming)
+        payload = {**existing, "num": len(articles), "articles": articles}
+        if manual:
+            payload["manual_updated_at"] = int(time.time())
+        else:
+            payload["synced_at"] = synced_at if synced_at is not None else int(time.time())
+        file.parent.mkdir(parents=True, exist_ok=True)
+        atomic_write_json(file, payload)
 
     async def get_strategy_impl(self, event: AstrMessageEvent, parse_str: str):
         """获取攻略实现函数，支持用户选择作者和文章进行查询。
@@ -888,27 +427,20 @@ class StrategyFeatureMixin(StrategyFeatureBase):
         yield event.plain_result(self._format_fugitive_result(matches[0]))
 
     async def get_code(self, link: str):
-        """获取密令实现函数，支持用户解析密令链接。
-        Args:
-            link: 密令链接。
-        Returns:
-            异步生成器，返回解析结果。
-        """
-        ret = {"code": "", "share": False}
-        exporter_api_url = self.config.get("exporter_api_url")
-        parse_code_result = await parse_code(exporter_api_url, link)
-        if parse_code_result.get("msg") == "解析成功":
-            code = parse_code_result["code"]
-            ret["code"] = code
-            self.write_codes(code)
-            logger.info(f"解析密令成功: {code}")
-            if parse_code_result["share"]:
-                ret["share"] = True
-            return ret
-
-        self.write_code_error(link)
-        logger.info(f"解析密令失败: {parse_code_result.get('msg')},链接: {link}")
-        return ret
+        try:
+            target = parse_target(link)
+            if target.kind != "article":
+                return {"code": "", "share": False}
+            html = await self._get_guide_client().article_html(target)
+            code, share = await asyncio.to_thread(extract_public_code, html)
+        except PublicPageError as exc:
+            logger.info("公开文章密令未读取：%s", exc.code)
+            return {"code": "", "share": False}
+        if not code:
+            self.write_code_error(target.url)
+        for item in dict.fromkeys(code.splitlines()):
+            self.write_codes(item)
+        return {"code": code, "share": share}
 
     def write_codes(self, code: str):
         """将解析到的密令写入本地文件，保存最近两个月内的密令数据。
@@ -996,4 +528,7 @@ class StrategyFeatureMixin(StrategyFeatureBase):
         Returns:
             None
         """
+        if not self._is_strategy_service_enabled():
+            await event.send(event.plain_result("⏸ 密令暂未开放，恢复时间未定。"))
+            return
         await self._send_codes_to_event(event)

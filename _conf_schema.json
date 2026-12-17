@@ -1,16 +1,4 @@
 {
-    "exporter_api_url": {
-        "description": "wechat-article-exporter API地址",
-        "type": "string",
-        "default": "https://localhost:3000",
-        "hint": "wechat-article-exporter API地址,最后不需要斜杠，例如：http://localhost:3000"
-    },
-    "exporter_auth_key": {
-        "description": "API认证密钥(auth-key)",
-        "type": "string",
-        "default": "",
-        "hint": "API认证密钥(auth-key)"
-    },
     "headers": {
         "description": "请求头信息",
         "type": "string",
@@ -26,7 +14,13 @@
     "web_portal_url": {
         "description": "网页绑定服务地址",
         "type": "string",
-        "hint": "例如 https://xiyujing.com/snail，末尾不要带斜杠",
+        "hint": "例如 https://portal.example.com",
+        "default": ""
+    },
+    "web_portal_binding_url": {
+        "description": "用户绑定页面地址",
+        "type": "string",
+        "hint": "选填。填写用户可访问的完整绑定页面地址，供群聊帮助显示。",
         "default": ""
     },
     "web_portal_sync_token": {

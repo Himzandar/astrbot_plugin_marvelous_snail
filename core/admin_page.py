@@ -11,7 +11,12 @@ from typing import Any, cast
 
 from astrbot.api import logger
 
-from .sign_in import CHANNEL_PLATFORM_NAMES
+from .sign_in import (
+    CHANNEL_PLATFORM_NAMES,
+    binds_account,
+    get_server,
+    sign_request,
+)
 from .signin_preferences import (
     GIFT_CLAIM_MODE_LABELS,
     GIFT_CLAIM_MODES,
@@ -24,8 +29,16 @@ from .signin_preferences import (
     write_signin_settings,
 )
 from .signin_summary import SUMMARY_DETAIL_MODE_LABELS, SUMMARY_DETAIL_MODES
+from .public_strategy import SOURCE_KEY
 from .strategy_settings import set_strategy_service_enabled
-from .utils import atomic_write_json
+from .utils import (
+    atomic_write_json,
+    binding_transaction,
+    commit_sign_results,
+    convert_to_query_bytes,
+    read_binding_document,
+    snapshot_sign_records,
+)
 
 try:
     from quart import jsonify as quart_jsonify
@@ -42,7 +55,6 @@ ROLE_ID_RE = re.compile(r"^\S{1,128}$")
 GAME_IDS = {"39": "官服", "26": "光子服"}
 MAX_ROLE_INFO_LENGTH = 200
 MAX_AUTHOR_NAME_LENGTH = 40
-MAX_FAKEID_LENGTH = 128
 MAX_PUSH_PLATFORM_LENGTH = 64
 MAX_PUSH_TARGET_LENGTH = 128
 MAX_ARTICLE_TITLE_LENGTH = 200
@@ -59,7 +71,6 @@ SIGN_STATES = {
     "unknown",
 }
 STRATEGY_AFFECTED_COMMANDS = [
-    "最强蜗牛 作者搜索",
     "最强蜗牛 作者添加",
     "最强蜗牛 作者删除",
     "最强蜗牛 作者列表",
@@ -111,26 +122,10 @@ def _as_bool(value: Any, default: bool = False) -> bool:
     return default
 
 
-def _mask_account(value: str) -> str:
-    value = str(value or "")
-    if len(value) >= 7:
-        return f"{value[:3]}****{value[-4:]}"
-    return "••••"
-
-
-def _mask_role_id(value: str) -> str:
-    value = str(value or "")
-    if len(value) >= 10:
-        return f"{value[:2]}••••{value[-2:]}"
-    return "••••"
-
-
-def _redact_sensitive_text(value: Any, secrets: tuple[str, ...] = ()) -> str:
-    text = str(value or "")
-    for secret in secrets:
-        if secret and len(secret) >= 4:
-            text = text.replace(secret, "••••")
-    return text
+def _plain_text(value: Any, fallback: str = "") -> str:
+    """返回记录里的原始文本，供已登录管理员查看完整信息。"""
+    text = str(value or "").strip()
+    return text or fallback
 
 
 def _normalize_text(
@@ -189,19 +184,6 @@ def _normalize_author_name(value: Any) -> str:
     if name in {".", ".."} or AUTHOR_NAME_FORBIDDEN_RE.search(name):
         raise ValueError('作者名称不能包含 / \\ : * ? " < > | 等字符')
     return name
-
-
-def _normalize_fakeid(value: Any, *, required: bool) -> str:
-    fakeid = str(value or "").strip()
-    if not fakeid:
-        if required:
-            raise ValueError("作者 fakeid 不能为空")
-        return ""
-    if len(fakeid) > MAX_FAKEID_LENGTH:
-        raise ValueError(f"作者 fakeid 不能超过 {MAX_FAKEID_LENGTH} 个字符")
-    if re.search(r"\s", fakeid):
-        raise ValueError("作者 fakeid 不能包含空白字符")
-    return fakeid
 
 
 def _normalize_push_definition(payload: dict[str, Any]) -> dict[str, str]:
@@ -274,12 +256,16 @@ def _describe_push_target(value: Any) -> dict[str, str]:
 
 
 class SnailAdminPageService:
-    """Build privacy-preserving snapshots and manage plugin data."""
+    """Build admin snapshots for logged-in AstrBot administrators.
+
+    管理页 API 继承 AstrBot 登录鉴权，只有已登录管理员能访问，因此角色详情
+    直接返回解密后的手机号与角色 ID，不再做脱敏，避免管理员无法核对数据。
+    """
 
     def __init__(self, plugin: Any):
         self.plugin = plugin
         self.version = self._read_version()
-        self._strategy_lock = asyncio.Lock()
+        self._strategy_lock = getattr(plugin, '_strategy_lock', None) or asyncio.Lock()
         self._push_lock = threading.Lock()
         self._signin_lock = threading.Lock()
 
@@ -330,7 +316,6 @@ class SnailAdminPageService:
             "runtime": {
                 "scheduler_running": bool(runtime.get("scheduler_running")),
                 "jobs": strategy_jobs,
-                "exporter_configured": bool(runtime.get("exporter_configured")),
                 "server_time": runtime.get("server_time", int(time.time())),
             },
             "strategy": strategy,
@@ -355,6 +340,15 @@ class SnailAdminPageService:
         )
         snapshot["scheduler_running"] = bool(runtime.get("scheduler_running"))
         snapshot["service_enabled"] = self.plugin._is_strategy_service_enabled()
+        status = getattr(self.plugin, "public_strategy_status", None)
+        sources = await status(saved_authors) if callable(status) else {}
+        snapshot["public_source_count"] = sum(len(items) for items in sources.values())
+        snapshot["covered_author_count"] = sum(
+            any(item["last_success"] and item["status"] in ("ok", "partial") for item in items)
+            for items in sources.values()
+        )
+        for item in snapshot["authors"]:
+            item["public_sources"] = sources.get(item["name"], [])
         return snapshot
 
     async def _load_saved_authors(self) -> dict[str, Any]:
@@ -624,12 +618,11 @@ class SnailAdminPageService:
 
     async def create_strategy_author(self, payload: dict[str, Any]) -> dict[str, Any]:
         name = _normalize_author_name(payload.get("name"))
-        fakeid = _normalize_fakeid(payload.get("fakeid"), required=True)
         async with self._strategy_lock:
             authors = await self._load_saved_authors_for_update()
             if name in authors:
                 raise ValueError("该作者已在保存列表中，请直接编辑")
-            authors[name] = fakeid
+            authors[name] = ""
             await self._put_kv_data("authors", authors)
         logger.info("最强蜗牛管理页新增攻略作者：%s", name)
         return {"action": "create-author", "name": name}
@@ -637,14 +630,11 @@ class SnailAdminPageService:
     async def update_strategy_author(self, payload: dict[str, Any]) -> dict[str, Any]:
         name = _normalize_author_name(payload.get("name"))
         new_name = _normalize_author_name(payload.get("new_name", name))
-        fakeid_input = _normalize_fakeid(payload.get("fakeid"), required=False)
 
         async with self._strategy_lock:
             authors = await self._load_saved_authors_for_update()
             if name not in authors:
                 raise ValueError("未找到该已保存作者，请刷新后重试")
-            current_fakeid = str(authors.get(name, "") or "")
-            fakeid = fakeid_input or current_fakeid
             if new_name != name and new_name in authors:
                 raise ValueError("该作者名称已存在")
 
@@ -652,29 +642,28 @@ class SnailAdminPageService:
             if new_name != name and new_name in articles:
                 raise ValueError("目标名称已有文章状态，请换一个名称")
 
-            fakeid_changed = fakeid != current_fakeid
             renamed = new_name != name
-            if not renamed and not fakeid_changed:
+            if not renamed:
                 return {
                     "action": "update-author",
                     "name": name,
                     "renamed": False,
-                    "fakeid_changed": False,
                     "changed": False,
                 }
 
             new_articles = dict(articles)
             articles_changed = False
             if name in new_articles:
-                article = new_articles.pop(name)
-                if not fakeid_changed:
-                    new_articles[new_name] = article
+                new_articles[new_name] = new_articles.pop(name)
                 articles_changed = True
 
+            sources = await self._load_kv_dict_for_update(SOURCE_KEY, "公开合集来源")
+            new_sources = dict(sources)
+            if name in new_sources:
+                new_sources[new_name] = new_sources.pop(name)
+
             new_authors = dict(authors)
-            if renamed:
-                new_authors.pop(name, None)
-            new_authors[new_name] = fakeid
+            new_authors[new_name] = new_authors.pop(name)
 
             cache_renamed = False
             try:
@@ -684,8 +673,15 @@ class SnailAdminPageService:
                     )
                 if articles_changed:
                     await self._put_kv_data("articles", new_articles)
+                if new_sources != sources:
+                    await self._put_kv_data(SOURCE_KEY, new_sources)
                 await self._put_kv_data("authors", new_authors)
             except Exception:
+                if new_sources != sources:
+                    try:
+                        await self._put_kv_data(SOURCE_KEY, sources)
+                    except Exception as rollback_exc:
+                        logger.warning("回滚公开合集来源失败：%s", rollback_exc)
                 if articles_changed:
                     try:
                         await self._put_kv_data("articles", articles)
@@ -701,17 +697,13 @@ class SnailAdminPageService:
                 raise
 
         logger.info(
-            "最强蜗牛管理页更新攻略作者：%s，重命名 %s，fakeid 变更 %s",
-            name,
-            renamed,
-            fakeid_changed,
+            "最强蜗牛管理页重命名攻略作者：%s → %s", name, new_name,
         )
         return {
             "action": "update-author",
             "name": new_name,
             "previous_name": name,
             "renamed": renamed,
-            "fakeid_changed": fakeid_changed,
             "changed": True,
         }
 
@@ -724,7 +716,6 @@ class SnailAdminPageService:
 
         async with self._strategy_lock:
             authors = await self._load_saved_authors_for_update()
-            articles = await self._load_kv_dict_for_update("articles", "攻略文章状态")
             cache_path = self._author_cache_path(name)
             cache_exists = cache_path.is_file()
             registration_exists = name in authors
@@ -733,24 +724,18 @@ class SnailAdminPageService:
             if not remove_registration and not cache_exists:
                 raise ValueError("未找到该作者的本地文章缓存")
 
-            new_authors = dict(authors)
-            new_articles = dict(articles)
             if remove_registration:
-                new_authors.pop(name, None)
-                new_articles.pop(name, None)
-
-            try:
-                if remove_registration and new_articles != articles:
-                    await self._put_kv_data("articles", new_articles)
-                if remove_registration:
+                sources = await self._load_kv_dict_for_update(SOURCE_KEY, "公开合集来源")
+                new_sources = {key: value for key, value in sources.items() if key != name}
+                new_authors = {key: value for key, value in authors.items() if key != name}
+                try:
+                    if sources != new_sources:
+                        await self._put_kv_data(SOURCE_KEY, new_sources)
                     await self._put_kv_data("authors", new_authors)
-            except Exception:
-                if remove_registration and new_articles != articles:
-                    try:
-                        await self._put_kv_data("articles", articles)
-                    except Exception as rollback_exc:
-                        logger.warning("回滚攻略文章状态失败: %s", rollback_exc)
-                raise
+                except Exception:
+                    if sources != new_sources:
+                        await self._put_kv_data(SOURCE_KEY, sources)
+                    raise
 
             cache_removed = False
             if delete_cache and cache_exists:
@@ -919,6 +904,7 @@ class SnailAdminPageService:
         imported = await self.plugin.sync_web_bindings()
         return {"imported": int(imported or 0)}
 
+    @binding_transaction
     def create_binding(self, payload: dict[str, Any]) -> dict[str, Any]:
         self._ensure_mutation_allowed()
         qq = _normalize_qq(payload.get("qq"))
@@ -948,6 +934,7 @@ class SnailAdminPageService:
         logger.info("最强蜗牛管理页新增绑定：QQ %s，角色序号 %s", qq, len(users))
         return {"action": "create", "qq": qq, "roles": len(users), "index": len(users)}
 
+    @binding_transaction
     def update_binding(self, payload: dict[str, Any]) -> dict[str, Any]:
         self._ensure_mutation_allowed()
         qq = _normalize_qq(payload.get("qq"))
@@ -1025,6 +1012,7 @@ class SnailAdminPageService:
             "identity_changed": identity_changed,
         }
 
+    @binding_transaction
     def delete_binding(self, payload: dict[str, Any]) -> dict[str, Any]:
         self._ensure_mutation_allowed()
         qq = _normalize_qq(payload.get("qq"))
@@ -1046,6 +1034,7 @@ class SnailAdminPageService:
             "user_removed": not users,
         }
 
+    @binding_transaction
     def delete_user(self, payload: dict[str, Any]) -> dict[str, Any]:
         self._ensure_mutation_allowed()
         qq = _normalize_qq(payload.get("qq"))
@@ -1057,6 +1046,245 @@ class SnailAdminPageService:
         self._remove_user_file(qq)
         logger.info("最强蜗牛管理页删除用户：QQ %s，角色数 %s", qq, deleted_roles)
         return {"action": "delete-user", "qq": qq, "deleted_roles": deleted_roles}
+
+    async def sign_binding(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """对单个角色手动执行一次签到，并把结果写回绑定数据。
+
+        管理页是管理员视图，这条路径只作用于一个角色：先按账号拉取角色列表
+        校验归属，再绑定会话、发起签到，最后按最新的读改写版本原子写回。
+        Args:
+            payload: 含 qq 与 index（1 起的角色序号）。
+        Returns:
+            dict[str, Any]: 本次签到的状态、消息与刷新后的角色快照。
+        Raises:
+            ValueError: 参数非法、记录缺失或运行状态不允许签到。
+        """
+        self._ensure_mutation_allowed()
+        qq = _normalize_qq(payload.get("qq"))
+        index = _as_int(payload.get("index"), -1)
+        if not getattr(self.plugin, "headers", None):
+            raise ValueError("未配置签到请求头，无法执行签到")
+
+        _, users, revision = self._load_users_for_update(qq)
+        if index < 1 or index > len(users):
+            raise ValueError("角色记录不存在，请刷新后重试")
+        record = users[index - 1]
+        if not isinstance(record, dict):
+            raise ValueError("该角色记录已损坏，无法签到")
+
+        originals = snapshot_sign_records(users, [record])
+
+        def save_sign_result() -> None:
+            if id(record) in originals and not commit_sign_results(
+                self.plugin, qq, revision, [(originals[id(record)], record)]
+            ):
+                raise RuntimeError("写入绑定数据失败")
+
+        label = _plain_text(record.get("info"), f"第 {index} 个角色")
+        is_channel = self.plugin._is_channel_record(record)
+        gift_claimed = False
+        gift_message = ""
+
+        if is_channel:
+            result = await self.plugin._sign_channel_record(record)
+            state = str(result.get("state", "failed"))
+            message = _plain_text(result.get("message"), "渠道服签到结束")
+            gift_summary = result.get("gift_summary") or {}
+            if isinstance(gift_summary, dict) and gift_summary.get("success_count"):
+                gift_claimed = True
+                gift_message = "领取活动礼包成功"
+            platform = self.plugin._get_channel_platform(record)
+        else:
+            try:
+                account = str(self.plugin._decrypt_data(str(record.get("account", ""))))
+                role_id = str(self.plugin._decrypt_data(str(record.get("role_id", ""))))
+            except Exception:
+                self.plugin._set_user_sign_status(record, "invalid", "账号数据解密失败")
+                save_sign_result()
+                raise ValueError("账号数据解密失败，请删除后重新添加") from None
+
+            game_id = str(self.plugin._get_bound_game_id(record))
+            try:
+                server_roles = await get_server(account)
+            except Exception as exc:
+                logger.warning("管理页签到拉取角色失败：QQ %s %s", qq, exc)
+                server_roles = []
+            if not isinstance(server_roles, list):
+                server_roles = []
+            matched = self.plugin._match_server_role(server_roles, game_id, role_id)
+            if matched is None:
+                message = "获取角色信息失败（角色不在该账号下或接口无返回）"
+                self.plugin._set_user_sign_status(record, "failed", message)
+                save_sign_result()
+                logger.warning(
+                    "最强蜗牛管理页手动签到失败：QQ %s，角色序号 %s，%s",
+                    qq,
+                    index,
+                    message,
+                )
+                return {
+                    "action": "sign",
+                    "qq": qq,
+                    "index": index,
+                    "state": "failed",
+                    "message": message,
+                    "item": self._build_role_item(record, index),
+                }
+
+            current_game_id = str(matched.get("game_id", game_id))
+            self.plugin._set_bound_game_id(record, current_game_id)
+            record["info"] = self.plugin._format_role_info(matched)
+            label = _plain_text(record.get("info"), label)
+
+            # 编码失败与请求失败分开处理，否则接口缺字段时只能看到笼统的“绑定异常”。
+            try:
+                payload_bytes = convert_to_query_bytes(matched, account)
+            except Exception as exc:
+                message = f"角色数据异常：{exc}"
+                self.plugin._set_user_sign_status(record, "invalid", message)
+                save_sign_result()
+                logger.warning(
+                    "最强蜗牛管理页手动签到失败：QQ %s，角色序号 %s，%s",
+                    qq,
+                    index,
+                    message,
+                )
+                return {
+                    "action": "sign",
+                    "qq": qq,
+                    "index": index,
+                    "state": "invalid",
+                    "message": message,
+                    "item": self._build_role_item(record, index),
+                }
+
+            bind_result: dict[str, Any]
+            try:
+                bind_result = await binds_account(self.plugin.headers, payload_bytes)
+            except Exception as exc:
+                logger.warning("管理页签到绑定异常：QQ %s %s", qq, exc)
+                bind_result = {"code": -1, "message": "绑定请求异常"}
+            if not isinstance(bind_result, dict) or bind_result.get("code") != 200:
+                message = _plain_text(
+                    (bind_result or {}).get("message")
+                    if isinstance(bind_result, dict)
+                    else "",
+                    "绑定失败",
+                )
+                self.plugin._set_user_sign_status(record, "failed", message)
+                save_sign_result()
+                logger.warning(
+                    "最强蜗牛管理页手动签到失败：QQ %s，角色序号 %s，%s",
+                    qq,
+                    index,
+                    message,
+                )
+                return {
+                    "action": "sign",
+                    "qq": qq,
+                    "index": index,
+                    "state": "failed",
+                    "message": message,
+                    "item": self._build_role_item(record, index),
+                }
+
+            sign_result: Any
+            try:
+                sign_result = await sign_request(self.plugin.headers, current_game_id)
+            except Exception as exc:
+                logger.warning("管理页签到请求异常：QQ %s %s", qq, exc)
+                sign_result = {"code": -1, "message": "签到请求异常"}
+            state, message = self.plugin._format_sign_result_message(sign_result)
+            self.plugin._set_user_sign_status(record, state, message)
+
+            try:
+                gift_summary = await self.plugin._claim_activity_gifts_for_role(
+                    current_game_id, role_id
+                )
+            except Exception as exc:
+                logger.warning("管理页领取活动礼包失败：QQ %s %s", qq, exc)
+                gift_summary = {}
+            if isinstance(gift_summary, dict) and gift_summary.get("success_count"):
+                gift_claimed = True
+                gift_message = "领取活动礼包成功"
+            platform = ""
+
+        save_sign_result()
+        logger.info(
+            "最强蜗牛管理页手动签到：QQ %s，角色序号 %s，%s，状态 %s",
+            qq,
+            index,
+            label,
+            state,
+        )
+        return {
+            "action": "sign",
+            "qq": qq,
+            "index": index,
+            "state": state,
+            "message": message,
+            "label": label,
+            "channel": is_channel,
+            "platform_name": CHANNEL_PLATFORM_NAMES.get(platform, platform)
+            if platform
+            else "",
+            "gift_claimed": gift_claimed,
+            "gift_message": gift_message,
+            "item": self._build_role_item(record, index),
+        }
+
+    def _build_role_item(self, record: dict[str, Any], index: int) -> dict[str, Any]:
+        """把一条角色记录整理成与管理页详情一致的单条快照。"""
+        is_channel = self.plugin._is_channel_record(record)
+        state, message, updated_at = self._sign_state(record)
+        account = ""
+        role_id = ""
+        platform = ""
+        if is_channel:
+            platform = self.plugin._get_channel_platform(record)
+            try:
+                role_id = str(
+                    self.plugin._decrypt_data(str(record.get("role_id", "")))
+                )
+            except Exception:
+                state = "invalid"
+                message = "渠道服角色数据解密失败"
+            return {
+                "index": index,
+                "binding_type": "channel",
+                "channel": True,
+                "platform": platform,
+                "platform_name": CHANNEL_PLATFORM_NAMES.get(
+                    platform, platform or "未知渠道"
+                ),
+                "info": _plain_text(record.get("info"), "未知渠道服角色"),
+                "game_id": "",
+                "server": f"渠道服 · {CHANNEL_PLATFORM_NAMES.get(platform, platform or '未知渠道')}",
+                "account": "",
+                "role_id": role_id,
+                "state": state,
+                "message": message,
+                "updated_at": updated_at,
+            }
+
+        try:
+            account = str(self.plugin._decrypt_data(str(record.get("account", ""))))
+            role_id = str(self.plugin._decrypt_data(str(record.get("role_id", ""))))
+        except Exception:
+            state = "invalid"
+            message = "账号数据解密失败"
+        game_id = str(self.plugin._get_bound_game_id(record))
+        return {
+            "index": index,
+            "info": _plain_text(record.get("info"), "未知角色"),
+            "game_id": game_id,
+            "server": self.plugin._get_server_type_name(game_id),
+            "account": account,
+            "role_id": role_id,
+            "state": state,
+            "message": message,
+            "updated_at": updated_at,
+        }
 
     def _ensure_mutation_allowed(self) -> None:
         reason = self._mutation_lock_reason()
@@ -1079,13 +1307,14 @@ class SnailAdminPageService:
                     continue
         return ""
 
+    @binding_transaction
     def _load_users_for_update(
         self, qq: str, *, allow_missing: bool = False
-    ) -> tuple[dict[str, Any], list[Any], tuple[int, int] | None]:
+    ) -> tuple[dict[str, Any], list[Any], tuple[int, int, int] | None]:
         revision = self.plugin._user_file_revision(qq)
-        data = self.plugin._load_user_data(qq)
+        data = read_binding_document(self.plugin._get_user_file(qq))
         if data is None:
-            if not allow_missing:
+            if not allow_missing or revision is not None:
                 raise ValueError("未找到该 QQ 的绑定数据")
             return {"num": 0, "users": []}, [], revision
         if not isinstance(data, dict):
@@ -1100,7 +1329,7 @@ class SnailAdminPageService:
         qq: str,
         data: dict[str, Any],
         users: list[Any],
-        expected_revision: tuple[int, int] | None = None,
+        expected_revision: tuple[int, int, int] | None = None,
     ) -> None:
         """写回绑定数据，并在读改写期间文件被改动时拒绝覆盖。
 
@@ -1305,8 +1534,8 @@ class SnailAdminPageService:
                         "info": "数据格式损坏",
                         "game_id": "",
                         "server": "未知服",
-                        "account": "••••",
-                        "role_id": "••••",
+                        "account": "",
+                        "role_id": "",
                         "state": "invalid",
                         "message": "角色记录格式异常",
                         "updated_at": 0,
@@ -1321,13 +1550,11 @@ class SnailAdminPageService:
                 channel_name = CHANNEL_PLATFORM_NAMES.get(
                     platform, platform or "未知渠道"
                 )
-                role_mask = "••••"
                 role_id = ""
                 try:
                     role_id = str(
                         self.plugin._decrypt_data(str(record.get("role_id", "")))
                     )
-                    role_mask = _mask_role_id(role_id)
                 except Exception:
                     state = "invalid"
                     message = "渠道服角色数据解密失败"
@@ -1339,28 +1566,22 @@ class SnailAdminPageService:
                         "channel": True,
                         "platform": platform,
                         "platform_name": channel_name,
-                        "info": _redact_sensitive_text(
-                            record.get("info", "未知渠道服角色"), (role_id,)
-                        ),
+                        "info": _plain_text(record.get("info"), "未知渠道服角色"),
                         "game_id": "",
                         "server": f"渠道服 · {channel_name}",
                         "account": "",
-                        "role_id": role_mask,
+                        "role_id": role_id,
                         "state": state,
-                        "message": _redact_sensitive_text(message, (role_id,)),
+                        "message": _plain_text(message),
                         "updated_at": updated_at,
                     }
                 )
                 continue
-            account_mask = "••••"
-            role_mask = "••••"
             account = ""
             role_id = ""
             try:
                 account = str(self.plugin._decrypt_data(str(record.get("account", ""))))
                 role_id = str(self.plugin._decrypt_data(str(record.get("role_id", ""))))
-                account_mask = _mask_account(account)
-                role_mask = _mask_role_id(role_id)
                 if account:
                     accounts.add(account)
             except Exception:
@@ -1370,18 +1591,15 @@ class SnailAdminPageService:
                 roles.append(
                     {
                         "index": index,
-                        "info": _redact_sensitive_text(
-                            record.get("info", "未知角色"),
-                            (account, role_id),
-                        ),
+                        "info": _plain_text(record.get("info"), "未知角色"),
                         "game_id": str(self.plugin._get_bound_game_id(record)),
                         "server": self.plugin._get_server_type_name(
                             self.plugin._get_bound_game_id(record)
                         ),
-                        "account": account_mask,
-                        "role_id": role_mask,
+                        "account": account,
+                        "role_id": role_id,
                         "state": state,
-                        "message": _redact_sensitive_text(message, (account, role_id)),
+                        "message": _plain_text(message),
                         "updated_at": updated_at,
                     }
                 )
@@ -1392,16 +1610,13 @@ class SnailAdminPageService:
             roles.append(
                 {
                     "index": index,
-                    "info": _redact_sensitive_text(
-                        record.get("info", "未知角色"),
-                        (account, role_id),
-                    ),
+                    "info": _plain_text(record.get("info"), "未知角色"),
                     "game_id": game_id,
                     "server": self.plugin._get_server_type_name(game_id),
-                    "account": account_mask,
-                    "role_id": role_mask,
+                    "account": account,
+                    "role_id": role_id,
                     "state": state,
-                    "message": _redact_sensitive_text(message, (account, role_id)),
+                    "message": _plain_text(message),
                     "updated_at": updated_at,
                 }
             )
@@ -1414,7 +1629,7 @@ class SnailAdminPageService:
             "status": self._user_status(state_counts, len(roles)),
             "state_counts": state_counts,
             "items": roles,
-            "masked": True,
+            "masked": False,
         }
 
     def _build_pending_snapshot(self) -> dict[str, Any]:
@@ -1596,13 +1811,6 @@ class SnailAdminPageService:
                         if str(target or "").strip()
                     ]
 
-        config = getattr(self.plugin, "config", {}) or {}
-        exporter_url_configured = bool(
-            str(config.get("exporter_api_url", "") or "").strip()
-        )
-        exporter_key_configured = bool(
-            str(config.get("exporter_auth_key", "") or "").strip()
-        )
         latest_cache_sync_at = max(
             (_as_int(item["cache_updated_at"]) for item in authors), default=0
         )
@@ -1620,9 +1828,6 @@ class SnailAdminPageService:
             "push_targets": push_targets,
             "push_target_count": len(push_targets),
             "push_file_present": push_file_present,
-            "exporter_configured": exporter_url_configured and exporter_key_configured,
-            "exporter_url_configured": exporter_url_configured,
-            "exporter_key_configured": exporter_key_configured,
             "sync_window_days": 7,
             "server_time": now,
         }
@@ -1660,10 +1865,6 @@ class SnailAdminPageService:
             "headers_configured": bool(getattr(self.plugin, "headers", None)),
             "portal_configured": self.plugin._get_portal_settings() is not None,
             "encryption_configured": bool(isinstance(secret, str) and secret.strip()),
-            "exporter_configured": bool(
-                str(config.get("exporter_api_url", "") or "").strip()
-                and str(config.get("exporter_auth_key", "") or "").strip()
-            ),
             "auto_sign_delay_seconds": self.plugin._get_auto_sign_delay_seconds(),
             "server_time": int(time.time()),
         }
@@ -1725,7 +1926,7 @@ class SnailAdminPageController:
                 "/admin/user",
                 self.page_user,
                 ["GET"],
-                "Load masked role details for one QQ",
+                "Load full role details for one QQ (admin only)",
             ),
             (
                 "/admin/sync",
@@ -1798,6 +1999,12 @@ class SnailAdminPageController:
                 self.page_user_delete,
                 ["POST"],
                 "Delete all role bindings for one QQ",
+            ),
+            (
+                "/admin/binding/sign",
+                self.page_binding_sign,
+                ["POST"],
+                "Run one sign-in for a single role binding (admin only)",
             ),
             (
                 "/admin/strategy/author/add",
@@ -1927,6 +2134,9 @@ class SnailAdminPageController:
         data = await asyncio.to_thread(
             self.service.set_strategy_service_enabled, payload
         )
+        configure = getattr(self.service.plugin, "configure_strategy_job", None)
+        if callable(configure):
+            await configure()
         return self._jsonify({"ok": True, "data": data})
 
     async def page_signin_gift_update(self):
@@ -1976,6 +2186,11 @@ class SnailAdminPageController:
     async def page_user_delete(self):
         payload = await self._json_body()
         data = await asyncio.to_thread(self.service.delete_user, payload)
+        return self._jsonify({"ok": True, "data": data})
+
+    async def page_binding_sign(self):
+        payload = await self._json_body()
+        data = await self.service.sign_binding(payload)
         return self._jsonify({"ok": True, "data": data})
 
     async def page_strategy_author_add(self):

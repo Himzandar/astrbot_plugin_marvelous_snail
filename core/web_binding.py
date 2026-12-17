@@ -21,11 +21,31 @@ from .sign_in import (
     get_server,
     sign_request,
 )
-from .utils import atomic_write_json, convert_to_query_bytes
+from .utils import (
+    atomic_write_json,
+    binding_lock,
+    binding_transaction,
+    commit_sign_results,
+    convert_to_query_bytes,
+    read_binding_document,
+    snapshot_sign_records,
+)
 
 QQ_RE = re.compile(r"^\d{5,12}$")
 PHONE_RE = re.compile(r"^1[3-9]\d{9}$")
 SIGN_MODES = {"auto", "manual", "instant"}
+
+# 网页绑定同步每 5 秒触发一次。每次调用都新建 ClientSession 会让每一次轮询
+# 都完整走一遍 TCP + TLS 握手：链路偶发丢一个握手包时，aiohttp 只能等到整条
+# 超时，日志里就留下一条内容为空的 TimeoutError。复用长连接后握手频率降到每
+# 连接一次，偶发单包丢失由 TCP 重传兜住，剩下的极少数失败再重试一次即可。
+PORTAL_CONNECT_TIMEOUT_SECONDS = 6
+PORTAL_TOTAL_TIMEOUT_SECONDS = 12
+PORTAL_DNS_CACHE_SECONDS = 300
+PORTAL_KEEPALIVE_SECONDS = 60
+PORTAL_CONNECTION_LIMIT = 4
+PORTAL_GET_ATTEMPTS = 2
+PORTAL_RETRY_BACKOFF_SECONDS = 0.3
 
 
 class WebBindingMixin:
@@ -59,6 +79,42 @@ class WebBindingMixin:
             return None
         return base_url, token
 
+    def _get_portal_session(self) -> aiohttp.ClientSession:
+        """返回插件级复用的 HTTP 会话，避免每 5 秒重建一次 TLS 连接。"""
+        session = getattr(self, "_portal_session", None)
+        if session is not None and not session.closed:
+            return session
+        connector = aiohttp.TCPConnector(
+            limit=PORTAL_CONNECTION_LIMIT,
+            limit_per_host=PORTAL_CONNECTION_LIMIT,
+            keepalive_timeout=PORTAL_KEEPALIVE_SECONDS,
+            ttl_dns_cache=PORTAL_DNS_CACHE_SECONDS,
+            enable_cleanup_closed=True,
+        )
+        session = aiohttp.ClientSession(
+            timeout=aiohttp.ClientTimeout(
+                total=PORTAL_TOTAL_TIMEOUT_SECONDS,
+                connect=PORTAL_CONNECT_TIMEOUT_SECONDS,
+            ),
+            connector=connector,
+            # 保持 aiohttp 默认（不读 HTTP_PROXY/HTTPS_PROXY）：原实现也没有走
+            # 代理，这里不能因为重构就悄悄改变出口路径。
+            trust_env=False,
+        )
+        self._portal_session = session
+        return session
+
+    async def close_portal_session(self) -> None:
+        """关闭复用的 HTTP 会话，供插件卸载与配置热重载时调用。"""
+        session = getattr(self, "_portal_session", None)
+        self._portal_session = None
+        if session is None or session.closed:
+            return
+        try:
+            await session.close()
+        except Exception as exc:
+            logger.debug(f"关闭网页绑定会话失败: {exc}")
+
     async def _portal_request(
         self,
         method: str,
@@ -77,21 +133,34 @@ class WebBindingMixin:
             "Authorization": f"Bearer {token}",
             "X-Snail-Signin-Running": signin_running,
         }
-        timeout = aiohttp.ClientTimeout(total=20)
-        try:
-            async with aiohttp.ClientSession(timeout=timeout) as session:
+        # 只有幂等的 GET 才重试：pending 是拉取语义，重发不会产生副作用。
+        # ack/result 是写操作（服务端按 request_id 去重，但重发仍会多一次状态
+        # 迁移），因此只尝试一次，失败留给下一轮轮询自然补偿。
+        attempts = PORTAL_GET_ATTEMPTS if method.upper() == "GET" else 1
+        for attempt in range(1, attempts + 1):
+            try:
+                session = self._get_portal_session()
                 request = session.get if method.upper() == "GET" else session.post
                 async with request(url, headers=headers, json=json_body) as response:
                     body = await response.text()
                     if response.status >= 400:
                         logger.warning(
-                            f"网页绑定接口 {endpoint} 返回 HTTP {response.status}: {body[:200]}"
+                            f"网页绑定接口 {endpoint} 返回 HTTP {response.status}: "
+                            f"{body[:200]}"
                         )
                         return None
                     return json.loads(body) if body else {}
-        except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
-            logger.warning(f"网页绑定接口 {endpoint} 请求失败: {exc}")
-            return None
+            except (aiohttp.ClientError, asyncio.TimeoutError, ValueError) as exc:
+                # TimeoutError 的 str() 是空串，只打异常对象会得到“请求失败: ”这样
+                # 无从判断的日志；补上类型名和尝试轮次。
+                logger.warning(
+                    f"网页绑定接口 {endpoint} 请求失败"
+                    f"（第 {attempt}/{attempts} 次）: "
+                    f"{type(exc).__module__}.{type(exc).__name__}: {exc!r}"
+                )
+                if attempt < attempts:
+                    await asyncio.sleep(PORTAL_RETRY_BACKOFF_SECONDS * attempt)
+        return None
 
     def _get_auto_sign_delay_seconds(self) -> int:
         raw = self.config.get("web_auto_sign_delay_seconds", 300)
@@ -170,13 +239,16 @@ class WebBindingMixin:
             path.unlink()
         return valid
 
-    def _remove_web_pending(self, qq: str, role_keys: set[str]) -> None:
+    def _remove_web_pending(self, qq: str, confirmed: dict[str, dict]) -> None:
         qq = re.sub(r"\D", "", str(qq))
+        records = self._load_web_pending(qq)
         remaining = [
             item
-            for item in self._load_web_pending(qq)
-            if str(item.get("role_key", "")) not in role_keys
+            for item in records
+            if item != confirmed.get(str(item.get("role_key", "")))
         ]
+        if len(remaining) == len(records):
+            return
         folder = self._get_web_pending_dir()
         path = folder / f"{qq}.json"
         if remaining:
@@ -287,15 +359,15 @@ class WebBindingMixin:
         self._write_web_pending(qq, list(by_key.values()))
         return staged
 
-    def _mark_auto_attempted(self, qq: str, role_keys: set[str]) -> None:
-        if not role_keys:
+    def _mark_auto_attempted(self, qq: str, attempted: dict[str, dict]) -> None:
+        if not attempted:
             return
         records = self._load_web_pending(qq)
         changed = False
         now = int(time.time())
         for record in records:
             if (
-                str(record.get("role_key", "")) in role_keys
+                record == attempted.get(str(record.get("role_key", "")))
                 and int(record.get("auto_attempted_at", 0) or 0) <= 0
             ):
                 record["auto_attempted_at"] = now
@@ -507,7 +579,12 @@ class WebBindingMixin:
             return 0
         if self._get_portal_settings() is None:
             return 0
-        async with self._get_web_sync_lock():
+        # 上一轮还在等网络时直接跳过本轮，而不是排队堆积：让 APScheduler 的
+        # max_instances 与这里保持一致，避免每 5 秒刷一条 skipped 告警。
+        lock = self._get_web_sync_lock()
+        if lock.locked():
+            return 0
+        async with lock:
             payload = await self._portal_request("GET", "pending")
             if not payload:
                 return 0
@@ -609,7 +686,7 @@ class WebBindingMixin:
                 ]
                 if not due:
                     continue
-                due_keys = {str(record.get("role_key", "")) for record in due}
+                attempted = {str(record.get("role_key", "")): record for record in due}
                 outcomes: dict[str, dict[str, str]] = {}
                 try:
                     (
@@ -619,7 +696,7 @@ class WebBindingMixin:
                         outcomes,
                     ) = await self._import_staged_bindings_detailed(qq, qq, due)
                 except Exception as exc:
-                    self._mark_auto_attempted(qq, due_keys)
+                    self._mark_auto_attempted(qq, attempted)
                     logger.exception(f"用户 {qq} 网页自动绑定导入失败: {exc}")
                     request_groups: dict[str, list[dict[str, Any]]] = {}
                     for record in due:
@@ -698,37 +775,13 @@ class WebBindingMixin:
                     f"用户 {qq} 网页自动任务完成：处理 {len(target_users)} 个角色，"
                     f"签到成功 {success}，已领取 {already_claimed}，失败 {failed}"
                 )
-                remaining_keys = {
-                    str(record.get("role_key", ""))
-                    for record in self._load_web_pending(qq)
-                    if str(record.get("role_key", "")) in due_keys
-                }
-                self._mark_auto_attempted(qq, remaining_keys)
+                self._mark_auto_attempted(qq, attempted)
                 if errors:
                     logger.warning(
                         f"用户 {qq} 网页自动签到存在未导入角色: "
                         + "；".join(errors[:3])
                     )
         return processed
-
-    def _bound_role_keys(
-        self, users: list[dict[str, Any]]
-    ) -> set[tuple[str, str, str]]:
-        keys: set[tuple[str, str, str]] = set()
-        for user in users:
-            try:
-                if self._is_channel_record(user):
-                    platform = self._get_channel_platform(user)
-                    role_id = self._decrypt_data(user["role_id"])
-                    if platform:
-                        keys.add((f"channel:{platform}", "", str(role_id)))
-                    continue
-                account = self._decrypt_data(user["account"])
-                role_id = self._decrypt_data(user["role_id"])
-                keys.add((str(account), str(user.get("game_id", "39")), str(role_id)))
-            except Exception:
-                continue
-        return keys
 
     @staticmethod
     def _match_server_role(
@@ -769,23 +822,24 @@ class WebBindingMixin:
         list[str],
         dict[str, dict[str, Any]],
     ]:
-        user_data = self._load_user_data(sender_key) or {"num": 0, "users": []}
-        users = user_data.get("users", []) if isinstance(user_data, dict) else []
-        if not isinstance(users, list):
-            users = []
-        bound_keys = self._bound_role_keys(users)
+        user_data = read_binding_document(self._get_user_file(sender_key)) or {}
+        users = user_data.get("users", [])
+        if not staged:
+            return users, [], [], {}
+        bound_keys = set()
         bound_info_by_key: dict[tuple[str, str, str], str] = {}
         for user in users:
             identity = self._role_identity_from_user(user)
             if identity is None:
                 continue
+            bound_keys.add(identity)
             info = str(user.get("info", "")).strip()
             if info and identity not in bound_info_by_key:
                 bound_info_by_key[identity] = info
         # 一次扫描建立归属索引，避免按角色逐个全量扫描用户目录。
         owner_index = self._build_role_owner_index()
         consumed: set[str] = set()
-        imported_users: list[dict[str, Any]] = []
+        candidates: dict[str, dict[str, Any]] = {}
         errors: list[str] = []
         outcomes: dict[str, dict[str, Any]] = {}
         role_cache: dict[str, list[dict[str, Any]]] = {}
@@ -861,8 +915,7 @@ class WebBindingMixin:
                         "pending", CHANNEL_SIGN_PENDING_MESSAGE
                     ),
                 }
-                users.append(user_record)
-                imported_users.append(user_record)
+                candidates[role_key] = user_record
                 outcomes[role_key] = {"state": "bound", "message": "渠道绑定成功"}
                 bound_keys.add(key)
                 consumed.add(role_key)
@@ -932,20 +985,63 @@ class WebBindingMixin:
                 "sign_status": self._build_sign_status("pending", "等待首次签到"),
             }
             self._set_bound_game_id(user_record, game_id)
-            users.append(user_record)
-            imported_users.append(user_record)
+            candidates[role_key] = user_record
             outcomes[role_key] = {"state": "bound", "message": "绑定成功"}
             bound_keys.add(key)
             consumed.add(role_key)
             owner_index[(account, game_id, role_id)] = sender_key
 
-        if imported_users and not self._save_user_data(
-            sender_key, {"num": len(users), "users": users}
-        ):
-            raise RuntimeError("写入本地绑定数据失败")
-        if consumed:
-            self._remove_web_pending(qq, consumed)
+        users, imported_users = self._commit_staged_bindings(
+            qq, sender_key, staged, candidates, consumed, errors, outcomes
+        )
         return users, imported_users, errors, outcomes
+
+    @binding_transaction
+    def _commit_staged_bindings(
+        self, qq, sender_key, staged, candidates, consumed, errors, outcomes
+    ):
+        data = read_binding_document(self._get_user_file(sender_key)) or {}
+        users = data.setdefault("users", [])
+        local_keys = {
+            identity for user in users
+            if (identity := self._role_identity_from_user(user)) is not None
+        }
+        owner_index = self._build_role_owner_index() if candidates else {}
+        imported_users = []
+        for role_key, record in candidates.items():
+            identity = self._role_identity_from_user(record)
+            owner = owner_index.get(identity)
+            if identity in local_keys:
+                message = f"重复绑定：{record['info']} 已在当前 QQ 绑定"
+            elif owner is not None:
+                message = f"重复绑定：{record['info']} 已被 QQ {owner} 绑定"
+                errors.append(message)
+            else:
+                users.append(record)
+                imported_users.append(record)
+                local_keys.add(identity)
+                continue
+            outcomes[role_key] = {"state": "duplicate", "message": message}
+
+        if imported_users:
+            data["num"] = len(users)
+            if not self._save_user_data(sender_key, data):
+                raise RuntimeError("写入本地绑定数据失败")
+
+        confirmed = {}
+        for record in staged:
+            role_key = str(record.get("role_key", ""))
+            if role_key not in consumed:
+                continue
+            if self._staged_identity(record) in local_keys:
+                confirmed[role_key] = record
+            elif outcomes[role_key]["state"] == "duplicate" and role_key not in candidates:
+                message = "绑定记录已变更，请重新签到导入"
+                errors.append(message)
+                outcomes[role_key] = {"state": "failed", "message": message}
+        if confirmed:
+            self._remove_web_pending(qq, confirmed)
+        return users, imported_users
 
     async def _sign_current_user_records(
         self,
@@ -965,8 +1061,18 @@ class WebBindingMixin:
                 role_cache[phone] = result or []
             return role_cache[phone]
 
+        with binding_lock:
+            latest = read_binding_document(self._get_user_file(sender_key))
+            revision = (
+                self._user_file_revision(sender_key)
+                if latest is not None and latest.get("users") == users
+                else None
+            )
         signing_users = users if target_users is None else target_users
+        originals = snapshot_sign_records(users, signing_users)
         for user in signing_users:
+            if not isinstance(user, dict):
+                continue
             info = str(user.get("info", "未知角色"))
             if self._is_channel_record(user):
                 result = await self._sign_channel_record(user)
@@ -1042,7 +1148,8 @@ class WebBindingMixin:
             except Exception as exc:
                 logger.warning(f"领取活动礼包失败: {exc}")
 
-        if not self._save_user_data(sender_key, {"num": len(users), "users": users}):
+        results = [(originals[id(user)], user) for user in signing_users if id(user) in originals]
+        if not commit_sign_results(self, sender_key, revision, results):
             raise RuntimeError("写入签到结果失败")
         return success_count, already_claimed_count, failed_count, details
 

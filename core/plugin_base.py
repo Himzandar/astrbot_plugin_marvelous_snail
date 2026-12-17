@@ -25,6 +25,7 @@ from astrbot.core.utils.astrbot_path import (
 )
 
 from .parse import Parse
+from .public_strategy import public_key
 from .sign_in import (
     CHANNEL_GAME_ID,
     CHANNEL_PLATFORM_NAMES,
@@ -33,7 +34,7 @@ from .sign_in import (
     sign_request,
 )
 from .signin_preferences import load_sign_push_payload, load_signin_settings
-from .utils import atomic_write_json, cron_to_human, get_week, merge_signed_users
+from .utils import atomic_write_json, binding_transaction, cron_to_human, get_week, read_binding_document
 
 PLUGIN_NAME = "astrbot_plugin_marvelous_snail"
 
@@ -66,9 +67,6 @@ class MarvelousSnailPluginBase(Star):
         self.cache_dir = Path(get_astrbot_temp_path()) / PLUGIN_NAME
         self.randomizer = random.SystemRandom()
         self.scheduler = AsyncIOScheduler()
-        # Per-sender search results: an index must only be valid for the
-        # administrator who originally performed the search.
-        self.authors: dict[str, dict[int, dict[str, str]]] = {}
         self.headers = self._parse_headers_config(config.get("headers", "{}"))
         self.style = None
         self._fugitives_data_cache: dict[str, Any] | None = None
@@ -83,12 +81,14 @@ class MarvelousSnailPluginBase(Star):
         }
         self._auto_sign_lock = asyncio.Lock()
 
-    async def get_saved_account(self):
-        """由strategy_feature提供实现。
-        Returns:
-            None
-        """
-        raise NotImplementedError()
+    @staticmethod
+    async def _deny_non_admin(event: AstrMessageEvent) -> bool:
+        """在执行前校验管理员身份，防止会话命令规则放宽权限。"""
+        if event.is_admin():
+            return False
+        await event.send(event.plain_result("仅 AstrBot 管理员可以使用此功能。"))
+        event.stop_event()
+        return True
 
     async def auto_sign_in(self):
         """由account_feature提供实现。
@@ -161,16 +161,7 @@ class MarvelousSnailPluginBase(Star):
             logger.error(f"无法加载 pillowmd 样式：{e}")
 
         self.scheduler.remove_all_jobs()
-        if not self._is_strategy_service_enabled():
-            logger.info("攻略服务已关闭，已跳过攻略更新监控任务")
-        elif self.config.get("exporter_auth_key") and self.config.get(
-            "exporter_api_url"
-        ):
-            await self._start_auto_job(
-                "get_updata_job", "*/50 * * * *", self.get_saved_account
-            )
-        else:
-            logger.warning("未配置 API 地址或密钥，已跳过攻略更新监控任务")
+        await self.configure_strategy_job()
 
         if self.headers:
             await self._start_auto_job(
@@ -221,6 +212,13 @@ class MarvelousSnailPluginBase(Star):
             None
         """
         logger.info("最强蜗牛插件已卸载")
+        # 复用的 HTTP 会话必须先关，否则卸载后连接池仍挂在旧事件循环上。
+        close_portal = getattr(self, "close_portal_session", None)
+        if close_portal is not None:
+            try:
+                await close_portal()
+            except Exception as exc:
+                logger.warning(f"关闭网页绑定会话失败: {exc}")
         if not self.scheduler.running:
             logger.info("调度器未运行，无需关闭")
             return
@@ -281,21 +279,13 @@ class MarvelousSnailPluginBase(Star):
         except Exception as e:
             logger.error(f"添加任务失败：{e}")
 
-    def _check_config(self) -> bool:
-        """检查是否已正确配置 API 地址和认证密钥
-        Returns:
-            bool: 如果配置正确返回 True，否则返回 False。
-        """
-        api_url = self.config.get("exporter_api_url")
-        auth_key = self.config.get("exporter_auth_key")
-        return bool(
-            api_url
-            and isinstance(api_url, str)
-            and api_url.strip()
-            and auth_key
-            and isinstance(auth_key, str)
-            and auth_key.strip()
-        )
+    async def configure_strategy_job(self):
+        job_id = "get_updata_job"
+        if self._is_strategy_service_enabled():
+            if not self.scheduler.get_job(job_id):
+                await self._start_auto_job(job_id, "*/50 * * * *", self.sync_public_strategy_job)
+        elif self.scheduler.get_job(job_id):
+            self.scheduler.remove_job(job_id)
 
     def _parse_headers_config(self, raw_headers: Any) -> dict[str, Any]:
         """解析 headers 配置项，支持直接使用字典或字符串形式的字典
@@ -327,21 +317,6 @@ class MarvelousSnailPluginBase(Star):
             return {}
 
         return parsed_headers
-
-    def _get_base_resp_error(self, payload: Any) -> str:
-        """提取导出器 API 错误信息，用于日志记录和用户反馈
-        Args:
-            payload: API 响应的原始数据，预期为包含 base_resp 的字典
-        Returns:
-            str: 提取到的错误信息，如果无法提取则返回 "未知错误"。
-        """
-        if isinstance(payload, dict):
-            base_resp = payload.get("base_resp")
-            if isinstance(base_resp, dict):
-                err_msg = base_resp.get("err_msg")
-                if isinstance(err_msg, str) and err_msg.strip():
-                    return err_msg
-        return "未知错误"
 
     @staticmethod
     def _get_server_type_name(game_id: Any) -> str:
@@ -456,22 +431,25 @@ class MarvelousSnailPluginBase(Star):
         if last_finished_at is not None:
             progress["last_finished_at"] = last_finished_at
 
-    def _format_auto_sign_progress(self) -> str:
+    def _format_auto_sign_progress(self, *, include_details: bool = False) -> str:
         """格式化当前定时签到进度。
+        Args:
+            include_details: 是否包含正在处理的用户和角色。
         Returns:
             str: 格式化后的定时签到进度字符串。
         """
         progress = self._auto_sign_progress
         if progress["running"]:
+            summary = (
+                "【定时签到进度】\n"
+                "状态: 进行中\n"
+                f"进度: {progress.get('completed_users', 0)}/{progress.get('total_users', 0)}"
+            )
+            if not include_details:
+                return summary
             current_user = progress.get("current_user") or "暂未开始具体用户"
             current_role = progress.get("current_role") or "暂未定位具体角色"
-            return (
-                "【定时签到进度】\n"
-                f"状态: 进行中\n"
-                f"进度: {progress.get('completed_users', 0)}/{progress.get('total_users', 0)}\n"
-                f"当前用户: {current_user}\n"
-                f"当前角色: {current_role}"
-            )
+            return f"{summary}\n当前用户: {current_user}\n当前角色: {current_role}"
 
         last_finished_at = progress.get("last_finished_at")
         if last_finished_at:
@@ -1058,6 +1036,8 @@ class MarvelousSnailPluginBase(Star):
     def _role_identity_from_user(
         self, user: dict[str, Any]
     ) -> tuple[str, str, str] | None:
+        if not isinstance(user, dict):
+            return None
         if self._is_channel_record(user):
             platform = self._get_channel_platform(user)
             if not platform:
@@ -1141,6 +1121,7 @@ class MarvelousSnailPluginBase(Star):
             return owner_index.get(target)
         return self._build_role_owner_index().get(target)
 
+    @binding_transaction
     def _cleanup_cross_user_duplicates(self) -> dict[str, int]:
         """清理跨 QQ 重复角色。
 
@@ -1202,7 +1183,8 @@ class MarvelousSnailPluginBase(Star):
             ]
             removed += len(users) - len(remaining)
             if remaining:
-                self._save_user_data(qq, {"num": len(remaining), "users": remaining})
+                user_data.update(num=len(remaining), users=remaining)
+                self._save_user_data(qq, user_data)
             else:
                 self._get_user_file(qq).unlink(missing_ok=True)
 
@@ -1251,22 +1233,13 @@ class MarvelousSnailPluginBase(Star):
             dict[str, Any] | None: 用户数据，如果不存在或读取失败则返回 None。
         """
         user_file = self._get_user_file(user_id)
-        if not user_file.exists():
-            return None
-
         try:
-            with user_file.open("r", encoding="utf-8") as f:
-                data = json.load(f)
-        except Exception as e:
+            return read_binding_document(user_file)
+        except (RuntimeError, ValueError) as e:
             logger.error(f"读取用户数据失败: {e}")
             return None
 
-        if not isinstance(data, dict):
-            logger.error(f"用户 {user_id} 的数据格式错误")
-            return None
-
-        return data
-
+    @binding_transaction
     def _save_user_data(self, user_id: str, data: dict[str, Any]) -> bool:
         """Atomically save one user's bindings.
 
@@ -1285,91 +1258,42 @@ class MarvelousSnailPluginBase(Star):
             logger.error(f"写入用户数据失败: {e}")
             return False
 
-    def _user_file_revision(self, user_id: str) -> tuple[int, int] | None:
+    def _user_file_revision(self, user_id: str) -> tuple[int, int, int] | None:
         """返回用户绑定文件的轻量版本标记。
 
         Args:
             user_id: 用户 ID。
         Returns:
-            tuple[int, int] | None: (mtime_ns, size)，文件不存在或不可读时返回 None。
+            tuple[int, int, int] | None: (inode, mtime_ns, size)，文件不存在或不可读时返回 None。
         """
         user_file = self._get_user_file(user_id)
         try:
             file_stat = user_file.stat()
-        except OSError:
+        except FileNotFoundError:
             return None
-        return (file_stat.st_mtime_ns, file_stat.st_size)
+        return (file_stat.st_ino, file_stat.st_mtime_ns, file_stat.st_size)
 
-    def _save_user_data_snapshot(
-        self,
-        user_id: str,
-        expected_revision: tuple[int, int] | None,
-        users: list[dict[str, Any]],
-    ) -> bool:
-        """写回长时间任务的签到结果，避免覆盖任务期间的用户改动。
-
-        全量签到要跨数分钟到数十分钟，期间用户可能在管理页或其它入口增删绑定。
-        直接整体覆盖会复活已删除的角色、丢掉新增的绑定；这里在检测到文件变化时
-        按角色身份合并，只把签到状态写回仍然存在的记录。
-
-        Args:
-            user_id: 用户 ID。
-            expected_revision: 任务开始时读取到的文件版本标记。
-            users: 本次任务产生的绑定记录列表。
-        Returns:
-            bool: 保存是否成功；文件已被删除时视为成功（不复活）。
-        """
-        current_revision = self._user_file_revision(user_id)
-        if current_revision is None:
-            if expected_revision is not None:
-                logger.info(
-                    "用户 %s 的绑定数据已在任务执行期间删除，已跳过写回", user_id
-                )
-            return True
-
-        if expected_revision is not None and current_revision != expected_revision:
-            latest = self._load_user_data(user_id)
-            latest_users = latest.get("users", []) if isinstance(latest, dict) else []
-            if isinstance(latest_users, list):
-                users = merge_signed_users(
-                    latest_users, users, self._role_identity_from_user
-                )
-                logger.info(
-                    "用户 %s 的绑定数据在任务执行期间发生变化，已按角色身份合并签到结果",
-                    user_id,
-                )
-
-        return self._save_user_data(user_id, {"num": len(users), "users": users})
-
+    @binding_transaction
     def _append_user_record(self, user_id: str, record: dict[str, Any]) -> bool:
-        """按单条记录增量落盘一条绑定。
-
-        批量绑定会在循环里等待多次网络请求，攒到最后一次性写盘时一旦异常或
-        插件重载就会整批丢失。这里每次成功都基于磁盘上的最新数据追加，并且
-        用角色身份去重，避免重复追加。
-
-        Args:
-            user_id: 用户 ID。
-            record: 单条绑定记录。
-        Returns:
-            bool: 保存是否成功。
-        """
-        data = self._load_user_data(user_id) or {"num": 0, "users": []}
-        users = data.get("users", []) if isinstance(data, dict) else []
+        """Append a binding against the latest role ownership and user data."""
+        try:
+            data = read_binding_document(self._get_user_file(user_id)) or {}
+        except (RuntimeError, ValueError) as exc:
+            logger.error(f"无法追加绑定: {exc}")
+            return False
+        users = data.setdefault("users", [])
         if not isinstance(users, list):
-            users = []
-
+            return False
         identity = self._role_identity_from_user(record)
-        if identity is not None:
-            for existing in users:
-                if (
-                    isinstance(existing, dict)
-                    and self._role_identity_from_user(existing) == identity
-                ):
-                    return True
-
+        if identity is None:
+            return False
+        if any(self._role_identity_from_user(user) == identity for user in users):
+            return True
+        if self._find_role_owner(*identity) is not None:
+            return False
         users.append(record)
-        return self._save_user_data(user_id, {"num": len(users), "users": users})
+        data["num"] = len(users)
+        return self._save_user_data(user_id, data)
 
     def _build_sign_status(self, state: str, message: str) -> dict[str, Any]:
         """构造统一的签到状态记录结构，便于后续落盘与展示。
@@ -1865,77 +1789,47 @@ class MarvelousSnailPluginBase(Star):
 
         return compacted
 
-    def _get_author_cache_key(self, article: dict[str, Any]) -> tuple[str, str] | None:
-        """生成文章缓存主键，优先使用 aid 以便覆盖作者二次编辑后的新链接。
-        Args:
-            article: 文章数据字典。
-        Returns:
-            tuple[str, str] | None: 文章缓存主键，如果无法生成则返回 None。
-        """
-        aid = article.get("aid")
-        if aid not in (None, ""):
-            return ("aid", str(aid))
-
-        title = str(article.get("title", "")).strip()
-        if title:
-            return ("title", title)
-
-        link = str(article.get("link", "")).strip()
-        if link:
-            return ("link", link)
-
-        return None
-
-    def _merge_author_articles(
-        self,
-        existing_articles: list[dict[str, Any]],
-        incoming_articles: list[dict[str, Any]],
-    ) -> list[dict[str, Any]]:
-        """合并作者文章缓存，覆盖旧链接并移除已删除文章。
-        Args:
-            existing_articles: 已有的文章列表。
-            incoming_articles: 新的文章列表。
-        Returns:
-            list[dict[str, Any]]: 合并后的文章列表。
-        """
-        article_map: dict[tuple[str, str], dict[str, Any]] = {}
-
-        for article in existing_articles:
+    def _merge_author_articles(self, existing_articles, incoming_articles):
+        """Preserve existing rows, retaining summaries when a public index has no digest."""
+        rows = list(existing_articles)
+        by_aid = {}
+        by_url = {}
+        for index, article in enumerate(rows):
             if not isinstance(article, dict):
                 continue
-            cache_key = self._get_author_cache_key(article)
-            if cache_key is None:
-                continue
-            compacted = self._compact_author_article(article)
-            if compacted is None:
-                continue
-            article_map[cache_key] = compacted
-
+            if article.get("aid") not in (None, ""):
+                by_aid[str(article["aid"])] = index
+            if key := public_key(article.get("link")):
+                by_url[key] = index
         for article in incoming_articles:
-            if not isinstance(article, dict):
+            compact = self._compact_author_article(article)
+            if compact is None:
                 continue
-            cache_key = self._get_author_cache_key(article)
-            if cache_key is None:
-                continue
-            if article.get("is_deleted") is True:
-                article_map.pop(cache_key, None)
-                continue
-            compacted = self._compact_author_article(article)
-            if compacted is None:
-                continue
-            article_map[cache_key] = compacted
+            aid = str(compact.get("aid", ""))
+            key = public_key(compact["link"])
+            index = by_aid.get(aid) if aid else None
+            if index is None:
+                index = by_url.get(key) if key else None
+            if index is None:
+                index = len(rows)
+                rows.append(compact)
+            else:
+                rows[index] = {**rows[index], **compact}
+            if aid:
+                by_aid[aid] = index
+            if key:
+                by_url[key] = index
 
-        merged_articles = list(article_map.values())
-        merged_articles.sort(
-            key=lambda item: (
-                item.get("update_time")
-                or item.get("create_time")
-                or item.get("aid")
-                or 0
-            ),
-            reverse=True,
-        )
-        return merged_articles
+        def timestamp(row):
+            if isinstance(row, dict):
+                try:
+                    stamp = int(row.get("update_time") or row.get("create_time") or 0)
+                    return stamp // 1000 if stamp > 10_000_000_000 else stamp
+                except (TypeError, ValueError):
+                    pass
+            return 0
+
+        return sorted(rows, key=timestamp, reverse=True)
 
     def _render_author_selection_markdown(self, authors: list[str]) -> str:
         """渲染作者选择卡片。

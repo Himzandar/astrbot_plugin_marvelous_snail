@@ -1,6 +1,7 @@
 from astrbot.api import llm_tool
 from astrbot.api.event import AstrMessageEvent, filter
 from astrbot.api.event.filter import command, command_group
+from astrbot.core.star.filter.command import GreedyStr
 
 from .core.account_feature import AccountFeatureMixin
 from .core.plugin_base import MarvelousSnailPluginBase
@@ -26,42 +27,39 @@ class MarvelousSnailPlugin(
         """
         pass
 
-    @filter.permission_type(filter.PermissionType.ADMIN)
-    @zqwn.command("作者搜索")
-    async def search_public_account(
-        self, event: AstrMessageEvent, keyword: str = "最强蜗牛", size: int = 5
-    ):
-        """搜索攻略作者实现函数，支持管理员搜索公共账号库中的攻略作者。
-        Args:
-            event: 消息事件对象。
-            keyword: 搜索关键词，默认为 "最强蜗牛"。
-            size: 返回结果数量，默认为 5。
-        Returns:
-            异步生成器，返回搜索结果。
-        """
-        if await self._pause_if_strategy_disabled(event):
-            return
-        async for result in self.search_public_account_impl(event, keyword, size):
-            yield result
-
-    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.permission_type(filter.PermissionType.ADMIN, raise_error=False)
     @zqwn.command("作者添加")
-    async def add_saved_account(self, event: AstrMessageEvent, index: str):
-        """添加已保存的账号实现函数，支持管理员将公共账号库中的账号添加到已保存账号列表。
-        Args:
-            event: 消息事件对象。
-            index: 要添加的账号索引。
-        Returns:
-            异步生成器，返回添加结果。
-        """
-        if await self._pause_if_strategy_disabled(event):
+    async def add_saved_account(self, event: AstrMessageEvent, link: GreedyStr):
+        """通过公开合集链接跟踪作者，或通过单篇链接补录攻略。"""
+        if await self._deny_non_admin(event) or await self._pause_if_strategy_disabled(event):
             return
-        async for result in self.add_saved_account_impl(event, index):
+        if not link.strip():
+            yield event.plain_result("用法：/最强蜗牛 作者添加 <公开合集或文章链接> [已有作者名]")
+            return
+        async for result in self.guide_admin_impl(event, "bind", link):
             yield result
 
-    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.permission_type(filter.PermissionType.ADMIN, raise_error=False)
+    @zqwn.command("攻略解绑")
+    async def remove_public_album(self, event: AstrMessageEvent, source: GreedyStr):
+        """停止跟踪作者的某个合集，保留已缓存攻略。"""
+        if await self._deny_non_admin(event):
+            return
+        async for result in self.guide_admin_impl(event, "remove", source):
+            yield result
+
+    @filter.permission_type(filter.PermissionType.ADMIN, raise_error=False)
+    @zqwn.command("攻略同步")
+    async def sync_public_strategy(self, event: AstrMessageEvent, author: GreedyStr):
+        """手动同步公开合集到本地，本次不推送。"""
+        if await self._deny_non_admin(event) or await self._pause_if_strategy_disabled(event):
+            return
+        async for result in self.guide_admin_impl(event, "sync", author):
+            yield result
+
+    @filter.permission_type(filter.PermissionType.ADMIN, raise_error=False)
     @zqwn.command("作者删除")
-    async def del_saved_account(self, event: AstrMessageEvent, name: str):
+    async def del_saved_account(self, event: AstrMessageEvent, name: GreedyStr):
         """删除已保存的账号实现函数，支持管理员将已保存账号列表中的账号删除。
         Args:
             event: 消息事件对象。
@@ -69,26 +67,23 @@ class MarvelousSnailPlugin(
         Returns:
             异步生成器，返回删除结果。
         """
+        if await self._deny_non_admin(event):
+            return
         if await self._pause_if_strategy_disabled(event):
             return
         async for result in self.del_saved_account_impl(event, name):
             yield result
 
-    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.permission_type(filter.PermissionType.ADMIN, raise_error=False)
     @zqwn.command("作者列表")
-    async def list_saved_accounts(self, event: AstrMessageEvent):
-        """列出已保存的账号实现函数，支持管理员查看已保存账号列表。
-        Args:
-            event: 消息事件对象。
-        Returns:
-            异步生成器，返回已保存账号列表。
-        """
-        if await self._pause_if_strategy_disabled(event):
+    async def list_saved_accounts(self, event: AstrMessageEvent, keyword: GreedyStr):
+        """查看攻略开关和作者来源状态，含未覆盖和部分覆盖。"""
+        if await self._deny_non_admin(event):
             return
-        async for result in self.list_saved_accounts_impl(event):
+        async for result in self.guide_admin_impl(event, "status", keyword):
             yield result
 
-    @filter.permission_type(filter.PermissionType.ADMIN)
+    @filter.permission_type(filter.PermissionType.ADMIN, raise_error=False)
     @zqwn.command("攻略推送列表")
     async def get_push_list(self, event: AstrMessageEvent):
         """获取攻略推送列表实现函数，支持管理员查看攻略推送列表。
@@ -97,11 +92,14 @@ class MarvelousSnailPlugin(
         Returns:
             异步生成器，返回攻略推送列表。
         """
+        if await self._deny_non_admin(event):
+            return
         if await self._pause_if_strategy_disabled(event):
             return
         async for result in self.get_push_list_impl(event):
             yield result
 
+    @filter.permission_type(filter.PermissionType.ADMIN)
     @zqwn.command("攻略推送")
     async def push_zqwn(self, event: AstrMessageEvent, enabled: str):
         """攻略推送实现函数，支持管理员开启或关闭攻略推送。
@@ -111,6 +109,8 @@ class MarvelousSnailPlugin(
         Returns:
             异步生成器，返回操作结果。
         """
+        if await self._deny_non_admin(event):
+            return
         if await self._pause_if_strategy_disabled(event):
             return
         async for result in self.push_zqwn_impl(event, enabled):
@@ -152,14 +152,17 @@ class MarvelousSnailPlugin(
         """
         await self.get_headers_impl(event, account)
 
+    @filter.permission_type(filter.PermissionType.ADMIN)
     @zqwn.command("批量绑定")
     async def batch_bind_accounts(self, event: AstrMessageEvent):
-        """批量绑定账号实现函数，支持用户批量绑定最强蜗牛账号。
+        """允许管理员批量绑定最强蜗牛账号。
         Args:
             event: 消息事件对象。
         Returns:
             None
         """
+        if await self._deny_non_admin(event):
+            return
         await self.batch_bind_accounts_impl(event)
 
     @command("签到")
@@ -187,15 +190,18 @@ class MarvelousSnailPlugin(
         """
         await self.delete_account_impl(event)
 
+    @filter.permission_type(filter.PermissionType.ADMIN)
     @command("定时签到推送")
     async def schedule_sign(self, event: AstrMessageEvent, enabled: str):
-        """定时签到推送实现函数，支持用户开启或关闭定时签到推送。
+        """允许管理员开启或关闭当前群的定时签到推送。
         Args:
             event: 消息事件对象。
             enabled: 是否启用定时签到推送，取值为 "开启" 或 "关闭"。
         Returns:
             异步生成器，返回操作结果。
         """
+        if await self._deny_non_admin(event):
+            return
         async for result in self.schedule_sign_impl(event, enabled):
             yield result
 
@@ -207,7 +213,10 @@ class MarvelousSnailPlugin(
         Returns:
             异步生成器，返回定时签到的当前进度。
         """
-        yield event.plain_result(self._format_auto_sign_progress())
+        include_details = event.is_admin() and event.is_private_chat()
+        yield event.plain_result(
+            self._format_auto_sign_progress(include_details=include_details)
+        )
 
     @filter.permission_type(filter.PermissionType.ADMIN)
     @command("强制执行自动签到")
@@ -218,6 +227,8 @@ class MarvelousSnailPlugin(
         Returns:
             None
         """
+        if await self._deny_non_admin(event):
+            return
         await self.force_auto_sign_impl(event)
 
     @command("最强蜗牛help")

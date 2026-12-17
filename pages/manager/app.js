@@ -17,6 +17,7 @@ const state = {
   drawerCloseTimer: null,
   lastFocusedElement: null,
   mutating: false,
+  signing: 0,
   editor: { mode: "create", qq: "", index: 0 },
   dialogCloseTimer: null,
   lastDialogFocus: null,
@@ -35,6 +36,10 @@ const state = {
 };
 
 const els = {
+  notifySummary: document.getElementById("notifySummary"),
+  attentionShortcut: document.getElementById("attentionShortcut"),
+  sideJump: document.getElementById("sideJump"),
+  authorSearch: document.getElementById("authorSearch"),
   versionBadge: document.getElementById("versionBadge"),
   lastUpdated: document.getElementById("lastUpdated"),
   serviceTabs: document.getElementById("serviceTabs"),
@@ -140,9 +145,6 @@ const els = {
   strategyAuthorFields: document.getElementById("strategyAuthorFields"),
   strategyPushFields: document.getElementById("strategyPushFields"),
   strategyAuthorName: document.getElementById("strategyAuthorName"),
-  strategyAuthorFakeid: document.getElementById("strategyAuthorFakeid"),
-  strategyFakeidRequired: document.getElementById("strategyFakeidRequired"),
-  strategyFakeidHint: document.getElementById("strategyFakeidHint"),
   strategyPushPlatform: document.getElementById("strategyPushPlatform"),
   strategyPushKind: document.getElementById("strategyPushKind"),
   strategyPushTarget: document.getElementById("strategyPushTarget"),
@@ -195,7 +197,6 @@ const els = {
 const QQ_PATTERN = /^\d{5,12}$/;
 const ACCOUNT_PATTERN = /^\d{6,20}$/;
 const AUTHOR_NAME_PATTERN = /^[^\x00-\x1f\x7f/\\:*?"<>|]{1,40}$/;
-const FAKEID_PATTERN = /^\S{1,128}$/;
 const PUSH_PLATFORM_PATTERN = /^[A-Za-z0-9_.-]{1,64}$/;
 const PUSH_TARGET_PATTERN = /^[^\s:]{1,128}$/;
 
@@ -209,6 +210,13 @@ const STATUS_META = {
   already_claimed: { label: "已领取", className: "status-already-claimed" },
   failed: { label: "失败", className: "status-failed" },
   invalid: { label: "数据异常", className: "status-invalid" },
+};
+
+const SIGN_STATE_TEXT = {
+  success: "签到成功",
+  already_claimed: "今日已领取",
+  failed: "签到失败",
+  invalid: "数据异常",
 };
 
 const mediaQuery =
@@ -337,6 +345,7 @@ function applyTheme() {
       : "浅色";
   setText(els.themeLabel, label);
   if (els.themeBtn) {
+    els.themeBtn.title = "当前主题：" + label + "，点击切换";
     els.themeBtn.setAttribute("aria-label", `当前主题：${label}，点击切换`);
   }
 }
@@ -353,6 +362,7 @@ function setActiveService(service, { focus = false } = {}) {
   const target = service === "strategy" ? "strategy" : "signin";
   state.activeService = target;
   const isStrategy = target === "strategy";
+  setText(els.sideJump, isStrategy ? "任务与推送 ↓" : "任务与设置 ↓");
   const activeTab = isStrategy ? els.strategyTab : els.signinTab;
   const inactiveTab = isStrategy ? els.signinTab : els.strategyTab;
 
@@ -466,7 +476,13 @@ function isMutationLocked() {
 
 function updateMutationControls() {
   const locked = isMutationLocked();
-  const busy = state.mutating;
+  const signing = Boolean(state.signing);
+  const busy = !state.bootstrap || state.mutating || signing;
+  els.syncBtn.disabled = !state.bootstrap || state.syncing;
+  els.attentionShortcut.disabled = !state.bootstrap;
+  els.authorSearch.disabled = !state.bootstrap;
+  els.searchInput.disabled = !state.bootstrap;
+  if (!state.bootstrap) els.strategyServiceToggle.disabled = true;
 
   if (els.addBindingBtn) {
     els.addBindingBtn.disabled = locked || busy;
@@ -490,7 +506,7 @@ function updateMutationControls() {
     button.disabled = busy;
   }
 
-  if (els.mutationPill) {
+  if (els.mutationPill && state.bootstrap) {
     els.mutationPill.className = `live-pill ${locked ? "is-locked" : "is-editable"}`;
     els.mutationPill.replaceChildren(
       createElement("i"),
@@ -506,7 +522,9 @@ function updateMutationControls() {
     button.disabled = locked || busy || forceDisabled;
     if (locked) button.title = getMutationLockMessage();
     else if (forceDisabled) button.title = "该记录数据异常，请删除后重新添加";
-    else button.removeAttribute("title");
+    else if (button.dataset.signAction !== undefined) {
+      button.title = "立即为该角色执行一次签到并刷新状态";
+    } else button.removeAttribute("title");
   }
 }
 
@@ -812,15 +830,6 @@ function openStrategyEditor(kind, mode, options = {}) {
 
   if (editorKind === "author") {
     els.strategyAuthorName.value = String(item?.name || "");
-    els.strategyAuthorFakeid.value = "";
-    els.strategyAuthorFakeid.required = editorMode === "create";
-    els.strategyFakeidRequired.hidden = editorMode === "edit";
-    els.strategyFakeidHint.textContent = editorMode === "edit"
-      ? "留空保持当前 fakeid，不会在页面回显"
-      : "仅写入插件 KV，不会在页面或快照中回显";
-    els.strategyAuthorFakeid.placeholder = editorMode === "edit"
-      ? "留空保持不变"
-      : "公众号唯一标识";
     setText(
       els.strategyDialogTitle,
       editorMode === "edit" ? "编辑攻略作者" : "新增攻略作者",
@@ -828,8 +837,8 @@ function openStrategyEditor(kind, mode, options = {}) {
     setText(
       els.strategyDialogSubtitle,
       editorMode === "edit"
-        ? `当前作者：${state.strategyEditor.name} · 可同时修改名称与认证信息`
-        : "填写公众号作者名称和 fakeid 后保存",
+        ? `当前作者：${state.strategyEditor.name} · 更改名称会同步移动原缓存和合集来源`
+        : "填写公众号作者名称后保存，公开合集请使用管理员指令绑定",
     );
   } else {
     els.strategyPushPlatform.value = String(item?.platform || "QQ");
@@ -855,23 +864,18 @@ function openStrategyEditor(kind, mode, options = {}) {
 function readStrategyForm() {
   return {
     authorName: String(els.strategyAuthorName.value || "").trim(),
-    fakeid: String(els.strategyAuthorFakeid.value || "").trim(),
     platform: String(els.strategyPushPlatform.value || "").trim(),
     kind: String(els.strategyPushKind.value || "").trim(),
     target: String(els.strategyPushTarget.value || "").trim(),
   };
 }
 
-function validateStrategyForm(kind, mode, values) {
+function validateStrategyForm(kind, values) {
   if (kind === "author") {
     if (!AUTHOR_NAME_PATTERN.test(values.authorName)) {
       return "作者名称应为 1-40 个字符，且不能包含 / \\ : * ? \" < > |";
     }
     if ([".", ".."].includes(values.authorName)) return "作者名称不能为 . 或 ..";
-    if (mode === "create" && !values.fakeid) return "请填写作者 fakeid";
-    if (values.fakeid && !FAKEID_PATTERN.test(values.fakeid)) {
-      return "作者 fakeid 不能包含空白，且不能超过 128 个字符";
-    }
     return "";
   }
 
@@ -891,7 +895,7 @@ async function submitStrategyForm(event) {
 
   const editor = state.strategyEditor;
   const values = readStrategyForm();
-  const validationMessage = validateStrategyForm(editor.kind, editor.mode, values);
+  const validationMessage = validateStrategyForm(editor.kind, values);
   if (validationMessage) {
     setStrategyFormHint(validationMessage);
     return;
@@ -907,13 +911,11 @@ async function submitStrategyForm(event) {
         await apiPost("admin/strategy/author/update", {
           name: editor.name,
           new_name: values.authorName,
-          fakeid: values.fakeid,
         });
         showToast("攻略作者已更新");
       } else {
         await apiPost("admin/strategy/author/add", {
           name: values.authorName,
-          fakeid: values.fakeid,
         });
         showToast("攻略作者已新增");
       }
@@ -1245,13 +1247,20 @@ function openBindingEditor(mode, options = {}) {
   els.bindingInfoHint.textContent = "仅用于管理页辨识，不影响签到";
 
   if (state.editor.mode === "edit" && item) {
+    const currentAccount = String(item.account || "");
+    const currentRoleId = String(item.role_id || "");
     els.bindingQQ.value = qq;
     els.bindingQQ.readOnly = true;
     els.bindingGame.value = String(item.game_id || "39");
     els.bindingInfo.value = String(item.info || "");
-    els.bindingAccount.placeholder = "留空保持不变";
-    els.bindingRole.placeholder = "留空保持不变";
-    els.bindingAccountHint.textContent = "手机号与角色 ID 同时填写才会修改身份";
+    els.bindingAccount.value = currentAccount;
+    els.bindingRole.value = currentRoleId;
+    els.bindingAccount.placeholder = "留空则保持不变";
+    els.bindingRole.placeholder = "留空则保持不变";
+    els.bindingAccountHint.textContent =
+      currentAccount && currentRoleId
+        ? "已填入当前手机号与角色 ID，仅修改其中一项会提示补全"
+        : "当前记录未取得手机号与角色 ID，填写后才会覆盖身份";
     els.bindingInfoHint.textContent = "留空保持当前备注，不影响签到";
     els.bindingAccount.required = false;
     els.bindingRole.required = false;
@@ -1260,7 +1269,7 @@ function openBindingEditor(mode, options = {}) {
     setText(els.bindingDialogTitle, "编辑角色绑定");
     setText(
       els.bindingDialogSubtitle,
-      `QQ ${qq} · 第 ${item.index} 个角色 · 身份留空则保持不变`,
+      `QQ ${qq} · 第 ${item.index} 个角色 · 当前身份已填入`,
     );
     setText(els.bindingSubmitBtn, "保存修改");
   } else {
@@ -1395,6 +1404,64 @@ async function deleteRoleBinding(qq, item) {
     updateMutationControls();
   }
 }
+
+async function signRoleBinding(qq, item, button) {
+  if (isMutationLocked()) {
+    showToast(`${getMutationLockMessage()}，请稍后再签到`, "error");
+    return;
+  }
+  if (state.signing) return;
+
+  const index = Number(item.index);
+  const label = String(item.info || `第 ${index} 个角色`);
+  const originalText = button ? button.textContent : "";
+  state.signing = index;
+  if (button) {
+    button.disabled = true;
+    button.classList.add("is-loading");
+    setText(button, "签到中…");
+  }
+  updateMutationControls();
+  setButtonBusy(index, true);
+
+  try {
+    const result = await apiPost("admin/binding/sign", { qq, index });
+    const stateLabel = SIGN_STATE_TEXT[String(result?.state || "").toLowerCase()];
+    if (result?.state === "success" || result?.state === "already_claimed") {
+      showToast(`${label}：${result?.message || stateLabel || "签到完成"}`);
+    } else {
+      showToast(`${label}：${result?.message || "签到失败"}`, "error");
+    }
+    await loadBootstrap();
+    await openUserDrawer(qq);
+  } catch (error) {
+    showToast(`签到失败：${normalizeError(error)}`, "error");
+    if (button && button.isConnected) {
+      setText(button, originalText);
+      button.classList.remove("is-loading");
+    }
+  } finally {
+    state.signing = 0;
+    setButtonBusy(index, false);
+    updateMutationControls();
+  }
+}
+
+function setButtonBusy(index, busy) {
+  for (const node of document.querySelectorAll("[data-sign-action]")) {
+    const card = node.closest(".role-card");
+    const cardIndex = card?.dataset?.roleIndex;
+    if (cardIndex === undefined || Number(cardIndex) !== Number(index)) continue;
+    node.classList.toggle("is-loading", Boolean(busy));
+    if (!busy && node.isConnected) {
+      setText(
+        node,
+        card?.classList.contains("is-invalid") ? "不可签到" : "签到",
+      );
+    }
+  }
+}
+
 
 async function deleteUserBindings(qq, roles) {
   if (isMutationLocked() || state.mutating) return;
@@ -1548,14 +1615,18 @@ function renderStats(stats) {
   setNumber(els.statAttention, stats.attention || 0);
   setNumber(els.statPending, stats.pending_web_requests || 0);
 
-  setText(els.statUsersHint, "读取自本地 users 数据");
+  const affected = state.users.filter((user) => user.status === "attention").length;
+  setText(els.statUsersHint, `正常 ${state.users.filter((user) => user.status === "healthy").length} 位`);
+  els.attentionShortcut.setAttribute("aria-label", `异常角色 ${stats.attention || 0} 个，筛选 ${affected} 位需关注用户`);
+  els.attentionShortcut.title = `失败 ${stats.failed || 0} · 数据异常 ${stats.invalid || 0}，点击筛选用户`;
+  els.attentionShortcut.parentElement.classList.toggle("has-issues", Boolean(stats.attention));
   setText(
     els.statRolesHint,
-    `成功 ${stats.success || 0} · 已领取 ${stats.already_claimed || 0} · 处理中 ${stats.pending || 0} · 异常 ${stats.invalid || 0}`,
+    `已领取 ${stats.already_claimed || 0} · 处理中 ${stats.pending || 0}`,
   );
   setText(
     els.statAttentionHint,
-    `失败 ${stats.failed || 0} · 数据异常 ${stats.invalid || 0}`,
+    `查看 ${affected} 位需关注用户 →`,
   );
   setText(
     els.statPendingHint,
@@ -1653,24 +1724,22 @@ function buildUserRow(user) {
   identity.appendChild(createElement("span", "user-avatar", qqSuffix));
   const identityCopy = createElement("span");
   identityCopy.appendChild(createElement("span", "user-primary", `QQ ${user.qq}`));
-  identityCopy.appendChild(
-    createElement("span", "user-secondary", `${user.accounts || 0} 个蜗牛账号`),
-  );
+  const secondary = createElement("span", "user-secondary", String(user.accounts || 0) + " 个蜗牛账号");
+  secondary.appendChild(createElement("span", "mobile-roles", " · " + (user.roles || 0) + " 个角色"));
+  identityCopy.appendChild(secondary);
   identity.appendChild(identityCopy);
 
   const bindingCell = createElement("span", "cell-stack user-binding-cell");
   bindingCell.appendChild(createElement("strong", "", `${user.roles || 0} 个角色`));
-  bindingCell.appendChild(createElement("small", "", `${user.accounts || 0} 个账号`));
+
 
   const signCell = createElement("span", "cell-stack user-sign-cell");
   signCell.appendChild(createElement("strong", "", `${user.success || 0} 成功`));
-  signCell.appendChild(
-    createElement(
-      "small",
-      "",
-      `${user.already_claimed || 0} 已领取 · ${user.failed || 0} 失败 · ${user.pending || 0} 处理中`,
-    ),
-  );
+  const outcomes = [
+    [user.already_claimed, "已领取"], [user.failed, "失败"],
+    [user.invalid, "异常"], [user.pending, "处理中"], [user.unknown, "未签到"],
+  ].filter(([count]) => count > 0).map(([count, label]) => `${count} ${label}`);
+  if (outcomes.length) signCell.appendChild(createElement("small", "", outcomes.join(" · ")));
 
   const statusCell = createElement("span", "user-status-cell");
   statusCell.appendChild(createStatusBadge(user.status));
@@ -1885,6 +1954,9 @@ function renderAutoSignProgress(runtime) {
   head.appendChild(createElement("span", "", total ? `${completed}/${total}` : "待命"));
 
   const track = createElement("div", "progress-track");
+  track.setAttribute("role", "progressbar");
+  track.setAttribute("aria-label", "全量签到完成比例");
+  if (total) track.setAttribute("aria-valuenow", String(Math.round(percent)));
   const bar = createElement("span");
   bar.style.width = `${percent}%`;
   track.appendChild(bar);
@@ -1929,6 +2001,12 @@ function buildStrategyAuthorCard(author) {
   const articleMetric = createElement("div", "strategy-metric");
   articleMetric.appendChild(createElement("strong", "", `${author.article_count || 0} 篇`));
   articleMetric.appendChild(createElement("span", "", "缓存文章"));
+  if (author.saved) {
+    const sources = Array.isArray(author.public_sources) ? author.public_sources : [];
+    const liveCount = sources.filter((item) => item.status === "ok" || item.status === "partial").length;
+    const state = sources.length ? "已核实 " + liveCount + " / " + sources.length + " 个公开合集" : "未覆盖 · 补公开合集或单篇";
+    badges.appendChild(createElement("span", "mini-tag", state));
+  }
   const latestMetric = createElement("div", "strategy-metric");
   const latestText = author.latest_article_at
     ? formatRelative(author.latest_article_at)
@@ -1963,12 +2041,13 @@ function buildStrategyAuthorCard(author) {
     actions.appendChild(editButton);
   }
   if (author.cached && author.cache_readable) {
-    const articlesButton = createElement("button", "strategy-card-action", "文章");
+    const articlesButton = createElement("button", "strategy-card-action", "查看文章");
     articlesButton.type = "button";
     articlesButton.addEventListener("click", () => {
       void openStrategyArticles(String(author.name || ""));
     });
-    actions.appendChild(articlesButton);
+    articlesButton.classList.add("is-articles");
+    actions.prepend(articlesButton);
   }
   if (author.cached) {
     const cacheButton = createElement("button", "strategy-card-action", "清理缓存");
@@ -2089,7 +2168,7 @@ function renderSigninPreferences(signin) {
   els.signinGiftPill.className = `health-pill ${claimMode === "all" ? "is-online" : "is-offline"}`;
   els.signinGiftPill.replaceChildren(
     createElement("i"),
-    document.createTextNode(claimMode === "all" ? "已启用" : "已关闭"),
+    document.createTextNode(claimMode === "all" ? "自动领取全部" : "不自动领取"),
   );
 
   const notification =
@@ -2120,6 +2199,7 @@ function renderSigninPreferences(signin) {
     ? notification.targets
     : [];
   setNumber(els.signinTargetCount, targets.length);
+  setText(els.notifySummary, els.signinNotifyEnabled.checked ? "已开启 · 目标" : "已关闭 · 目标");
   if (!targets.length) {
     els.signinTargetList.replaceChildren(
       createElement("div", "empty-inline", "尚未配置签到通知目标"),
@@ -2135,6 +2215,8 @@ function renderSigninPreferences(signin) {
 }
 
 function renderSigninUnavailable() {
+  setText(els.notifySummary, "不可用");
+  setText(els.mutationPill, "不可用");
   els.signinGiftPill.className = "health-pill is-offline";
   els.signinGiftPill.replaceChildren(
     createElement("i"),
@@ -2179,14 +2261,29 @@ function renderStrategyUnavailable() {
   );
 }
 
-function renderStrategy(strategy) {
+function renderAuthors(strategy) {
   const authors = Array.isArray(strategy.authors) ? strategy.authors : [];
+  const query = els.authorSearch.value.trim().toLowerCase();
+  const matches = authors.filter((author) => String(author.name || "").toLowerCase().includes(query));
+  setText(els.strategyAuthorSummary, query
+    ? `匹配 ${matches.length} / ${authors.length} 位作者`
+    : `共 ${authors.length} 位作者 · ${strategy.readable_author_count || 0} 位缓存可读`);
+  setNumber(els.strategyAuthorCount, matches.length);
+  const list = document.createDocumentFragment();
+  for (const author of matches) list.appendChild(buildStrategyAuthorCard(author));
+  if (!matches.length) {
+    list.appendChild(createElement("div", "empty-inline", query ? "未找到匹配作者，请更换关键词。" : "暂无攻略作者缓存"));
+  }
+  els.strategyAuthorList.replaceChildren(list);
+}
+
+function renderStrategy(strategy) {
   const pushTargets = Array.isArray(strategy.push_targets)
     ? strategy.push_targets
     : [];
   const job = strategy.job || null;
   const serviceEnabled = strategy.service_enabled !== false;
-  const exporterConfigured = Boolean(strategy.exporter_configured);
+  const hasPublicSources = Number(strategy.public_source_count || 0) > 0;
   const jobRunning = Boolean(job && strategy.scheduler_running);
   const latestSync = Number(strategy.latest_cache_sync_at || 0);
 
@@ -2201,7 +2298,7 @@ function renderStrategy(strategy) {
       : "已暂停：攻略相关指令统一回复暂停提示，攻略更新任务不会执行。重新开启后立即恢复。",
   );
 
-  setNumber(els.strategyStatAuthors, strategy.saved_author_count || authors.length);
+  setNumber(els.strategyStatAuthors, strategy.saved_author_count ?? strategy.authors?.length ?? 0);
   setText(
     els.strategyStatAuthorsHint,
     `缓存 ${strategy.cached_author_count || 0} · 可读 ${strategy.readable_author_count || 0}`,
@@ -2209,7 +2306,7 @@ function renderStrategy(strategy) {
   setNumber(els.strategyStatArticles, strategy.article_count || 0);
   setText(
     els.strategyStatArticlesHint,
-    latestSync ? `最近同步 ${formatRelative(latestSync)}` : "尚无缓存同步记录",
+    latestSync ? `本地缓存时间 ${formatRelative(latestSync)}` : "尚无缓存同步记录",
   );
   setNumber(els.strategyStatTargets, strategy.push_target_count || 0);
   const groupCount = pushTargets.filter((item) => item.kind === "group").length;
@@ -2223,7 +2320,7 @@ function renderStrategy(strategy) {
 
   setText(
     els.strategyStatJob,
-    !serviceEnabled ? "已暂停" : jobRunning ? "运行中" : exporterConfigured ? "待启用" : "未配置",
+    !serviceEnabled ? "已暂停" : jobRunning ? "运行中" : hasPublicSources ? "待启用" : "未配置",
   );
   const nextRun = parseISOTime(job?.next_run_time);
   setText(
@@ -2232,12 +2329,12 @@ function renderStrategy(strategy) {
       ? "服务开关关闭，更新任务不会注册"
       : nextRun
         ? `下次更新 ${formatRelative(nextRun)}`
-        : exporterConfigured
-          ? "已配置服务，但更新任务未注册"
-          : "需要配置 API 地址与认证密钥",
+        : hasPublicSources
+          ? "已登记公开合集，但更新任务未注册"
+          : "暂无公开合集。管理员可使用「最强蜗牛 作者添加 <合集链接>」",
   );
 
-  const ready = serviceEnabled && exporterConfigured && jobRunning;
+  const ready = serviceEnabled && hasPublicSources && jobRunning;
   els.strategyHealthPill.className = `health-pill ${ready ? "is-online" : "is-offline"}`;
   els.strategyHealthPill.replaceChildren(
     createElement("i"),
@@ -2246,7 +2343,7 @@ function renderStrategy(strategy) {
         ? "已暂停"
         : ready
           ? "运行中"
-          : exporterConfigured
+          : hasPublicSources
             ? "待启用"
             : "未配置",
     ),
@@ -2254,8 +2351,8 @@ function renderStrategy(strategy) {
 
   const checks = [
     ["服务开关", serviceEnabled],
-    ["攻略 API 地址", strategy.exporter_url_configured],
-    ["API 认证密钥", strategy.exporter_key_configured],
+    ["已有公开合集", hasPublicSources],
+    ["至少一位作者已同步", Number(strategy.covered_author_count || 0) > 0],
     ["更新任务", Boolean(job)],
     ["调度器", strategy.scheduler_running],
   ];
@@ -2271,9 +2368,9 @@ function renderStrategy(strategy) {
       createElement(
         "div",
         "empty-inline",
-        exporterConfigured
-          ? "已配置攻略服务，但更新任务没有注册"
-          : "未配置攻略 API 地址或认证密钥，更新任务未注册",
+        hasPublicSources
+          ? "已登记公开合集，但更新任务未注册"
+          : "攻略更新任务未注册",
       ),
     );
   } else {
@@ -2290,24 +2387,7 @@ function renderStrategy(strategy) {
     els.strategyJobList.replaceChildren(row);
   }
 
-  setText(
-    els.strategyAuthorSummary,
-    authors.length
-      ? `共 ${authors.length} 位作者 · ${strategy.readable_author_count || 0} 位缓存可读 · ${strategy.article_count || 0} 篇文章`
-      : "当前没有已保存或已缓存的攻略作者",
-  );
-  setNumber(els.strategyAuthorCount, authors.length);
-  if (!authors.length) {
-    els.strategyAuthorList.replaceChildren(
-      createElement("div", "empty-inline", "暂无攻略作者缓存"),
-    );
-  } else {
-    const authorFragment = document.createDocumentFragment();
-    for (const author of authors) {
-      authorFragment.appendChild(buildStrategyAuthorCard(author));
-    }
-    els.strategyAuthorList.replaceChildren(authorFragment);
-  }
+  renderAuthors(strategy);
 
   setText(
     els.strategyPushSummary,
@@ -2364,7 +2444,7 @@ function closeUserDrawer() {
 
 function renderDrawerLoading() {
   els.drawerBody.replaceChildren(
-    createElement("div", "drawer-loading", "正在读取脱敏角色详情…"),
+    createElement("div", "drawer-loading", "正在读取角色详情…"),
   );
 }
 
@@ -2384,6 +2464,7 @@ function buildRoleCard(item, qq) {
   const stateKey = String(item.state || "unknown").toLowerCase();
   const isChannel = item.binding_type === "channel" || Boolean(item.channel);
   const card = createElement("article", `role-card is-${stateKey}`);
+  card.dataset.roleIndex = String(item.index ?? "");
   const top = createElement("div", "role-top");
   top.appendChild(createElement("span", "role-name", item.info || "未知角色"));
   top.appendChild(createStatusBadge(stateKey));
@@ -2416,6 +2497,25 @@ function buildRoleCard(item, qq) {
   }
 
   const actions = createElement("div", "role-actions");
+  const signButton = createElement(
+    "button",
+    "role-action is-primary",
+    stateKey === "invalid" ? "不可签到" : "签到",
+  );
+  signButton.type = "button";
+  signButton.dataset.mutationAction = "";
+  signButton.dataset.signAction = "";
+  signButton.dataset.forceDisabled = stateKey === "invalid" ? "1" : "0";
+  signButton.title =
+    stateKey === "invalid"
+      ? "该记录数据异常，请删除后重新添加"
+      : "立即为该角色执行一次签到并刷新状态";
+  signButton.setAttribute("aria-label", `为第 ${item.index} 个角色签到`);
+  signButton.addEventListener("click", () => {
+    void signRoleBinding(qq, item, signButton);
+  });
+  actions.append(signButton);
+
   if (!isChannel) {
     const editButton = createElement("button", "role-action", "编辑");
     editButton.type = "button";
@@ -2455,17 +2555,17 @@ function renderUserDetail(data) {
   setText(els.drawerTitle, `QQ ${qq}`);
   setText(
     els.drawerSubtitle,
-    `最近更新 ${formatRelative(data.last_updated)} · 数据已脱敏`,
+    `最近更新 ${formatRelative(data.last_updated)} · 管理员视图`,
   );
 
   const summary = createElement("div", "drawer-summary");
   const summaryCopy = createElement("div", "drawer-summary-primary");
-  summaryCopy.appendChild(createElement("strong", "", `QQ ${qq}`));
+  summaryCopy.appendChild(createElement("strong", "", `${data.accounts || 0} 个账号 · ${data.roles || 0} 个角色`));
   summaryCopy.appendChild(
     createElement(
       "span",
       "",
-      `${data.accounts || 0} 个账号 · ${data.roles || 0} 个角色 · 最近 ${formatRelative(data.last_updated)}`,
+      `上次更新 ${formatDateTime(data.last_updated)}`,
     ),
   );
   summary.appendChild(summaryCopy);
@@ -2505,7 +2605,7 @@ function renderUserDetail(data) {
 
   const heading = createElement("div", "detail-section-heading");
   heading.appendChild(createElement("h3", "", "角色明细"));
-  heading.appendChild(createElement("span", "", `${items.length} 个角色 · 已脱敏`));
+  heading.appendChild(createElement("span", "", `${items.length} 个角色 · 完整信息`));
 
   const roleList = createElement("div", "role-list");
   if (items.length) {
@@ -2521,7 +2621,7 @@ function renderUserDetail(data) {
   const note = createElement(
     "p",
     "detail-note",
-    "管理页只展示脱敏后的手机号与角色 ID。官服角色可新增或编辑；渠道服角色仅能通过网页提交绑定，管理页只允许删除，签到状态展示最近一次自动或手动签到结果。",
+    "管理页面向已登录管理员，展示解密后的手机号与角色 ID，便于核对与排障。官服角色可新增或编辑；渠道服角色仅能通过网页提交绑定，管理页只允许删除，签到状态展示最近一次自动或手动签到结果。",
   );
   const lockNote = createElement(
     "p",
@@ -2585,7 +2685,7 @@ async function syncWebBindings() {
     els.syncBtn.disabled = false;
     els.syncBtn.classList.remove("is-loading");
     els.syncBtn.removeAttribute("aria-busy");
-    setText(label, "同步网页申请");
+    setText(label, "同步申请");
   }
 }
 
@@ -2656,15 +2756,32 @@ function bindEvents() {
     setActiveService(tabs[nextIndex].dataset.service, { focus: true });
   });
 
+  els.authorSearch.addEventListener("input", () => renderAuthors(state.bootstrap?.strategy || {}));
+  els.sideJump.addEventListener("click", () => {
+    const view = state.activeService === "strategy" ? els.strategyView : els.signinView;
+    const side = view.querySelector(".side-column");
+    side.focus({ preventScroll: true });
+    side.scrollIntoView({ block: "start" });
+  });
+  els.attentionShortcut.addEventListener("click", () => {
+    state.query = els.searchInput.value = "";
+    const filter = els.filterPills.querySelector('[data-filter="attention"]');
+    filter.click();
+    filter.focus({ preventScroll: true });
+    filter.scrollIntoView({ block: "nearest" });
+  });
+
   els.filterPills.addEventListener("click", (event) => {
     const button = event.target.closest("[data-filter]");
     if (!button) return;
+    els.userList.scrollTop = 0;
     state.filter = button.dataset.filter || "all";
     renderFilterCounts();
     renderUserList();
   });
 
   els.searchInput.addEventListener("input", () => {
+    els.userList.scrollTop = 0;
     state.query = els.searchInput.value || "";
     renderUserList();
   });
@@ -2725,6 +2842,7 @@ function bindEvents() {
     if (
       event.key === "/" &&
       state.activeService === "signin" &&
+      !document.querySelector('[role="dialog"]:not([hidden])') &&
       !event.ctrlKey &&
       !event.metaKey &&
       !event.altKey &&
@@ -2748,6 +2866,7 @@ async function init() {
     if (state.themePreference === "auto") applyTheme();
   });
   bindEvents();
+  updateMutationControls();
 
   try {
     await waitForBridgeReady();

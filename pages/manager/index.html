@@ -4,27 +4,26 @@
     <meta charset="utf-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1" />
     <meta name="color-scheme" content="light dark" />
-    <meta name="theme-color" content="#0f172a" />
+    <meta name="theme-color" content="#397453" />
     <title>最强蜗牛管理</title>
     <link rel="icon" href="data:," />
-    <link rel="stylesheet" href="./styles.css?v=1.16.9" />
+    <link rel="stylesheet" href="./styles.css?v=1.17.4" />
   </head>
   <body>
-    <div class="ambient ambient-one" aria-hidden="true"></div>
-    <div class="ambient ambient-two" aria-hidden="true"></div>
-
     <div class="page-shell">
       <header class="page-header">
         <div class="brand-lockup">
-          <div class="brand-mark" aria-hidden="true">蜗</div>
-          <div class="brand-copy">
-            <div class="eyebrow">MARVELOUS SNAIL · CONTROL ROOM</div>
-            <h1>最强蜗牛管理</h1>
-            <p>
-              签到服务与攻略服务独立管理
-              <span class="version-badge" id="versionBadge">读取中</span>
-            </p>
-          </div>
+          <svg class="brand-mark" viewBox="0 0 78 58" aria-hidden="true">
+            <path fill="#77a563" d="M16 32Q2 32 2 17q14 0 14 15M16 28Q7 12 23 5q5 13-7 23"/>
+            <path fill="#f5bd5f" d="M16 43a21 21 0 1 1 35-2Z"/>
+            <path d="M25 42c-13-11-2-30 12-24 12 5 6 21-4 16-5-3-1-9 3-6" fill="none"/>
+            <path d="m54 26-3-11m14 9 4-12"/>
+            <circle cx="51" cy="14" r="2.5"/><circle cx="69" cy="11" r="2.5"/>
+            <path fill="#a3cc88" d="M4 45c19-9 40 3 44-14 3-14 24-13 24 2 0 12-13 19-28 19H20Q9 52 4 45Z"/>
+            <path d="M57 31v1m9-1v1m-7 5q3 3 6 0"/>
+          </svg>
+          <h1>最强蜗牛管理</h1>
+          <span class="version-badge" id="versionBadge">读取中</span>
         </div>
 
         <div class="header-actions">
@@ -38,7 +37,7 @@
             </svg>
             <span id="themeLabel">跟随系统</span>
           </button>
-          <button class="button ghost" id="refreshBtn" type="button">
+          <button class="button ghost" id="refreshBtn" aria-label="刷新" type="button">
             <svg viewBox="0 0 24 24" aria-hidden="true">
               <path d="M20 11a8.1 8.1 0 0 0-15.5-2M4 4v5h5"></path>
               <path d="M4 13a8.1 8.1 0 0 0 15.5 2M20 20v-5h-5"></path>
@@ -54,277 +53,250 @@
         <button class="banner-close" id="dismissBannerBtn" type="button" aria-label="关闭提示">×</button>
       </div>
 
-      <nav class="service-tabs" id="serviceTabs" role="tablist" aria-label="服务管理">
-        <button class="service-tab is-active" id="signinTab" type="button" role="tab" aria-selected="true" aria-controls="signinView" data-service="signin">
-          <span class="service-tab-mark" aria-hidden="true">签</span>
-          <span class="service-tab-copy">
+      <div class="service-bar">
+        <nav class="service-tabs" id="serviceTabs" role="tablist" aria-label="服务管理">
+          <button class="service-tab is-active" id="signinTab" type="button" role="tab" aria-selected="true" aria-controls="signinView" data-service="signin">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 5h14q2 0 2 2v12q0 2-2 2H5q-2 0-2-2V7q0-2 2-2M7 3v4m10-4v4M3 10h18m-13 5 3 3 5-5"/></svg>
             <strong>签到服务</strong>
-            <small>账号绑定、网页申请与签到任务</small>
-          </span>
-          <span class="service-tab-count" id="signinTabCount">0</span>
-        </button>
-        <button class="service-tab" id="strategyTab" type="button" role="tab" aria-selected="false" aria-controls="strategyView" data-service="strategy" tabindex="-1">
-          <span class="service-tab-mark is-strategy" aria-hidden="true">攻</span>
-          <span class="service-tab-copy">
+            <span class="service-tab-count" id="signinTabCount">0</span>
+          </button>
+          <button class="service-tab" id="strategyTab" type="button" role="tab" aria-selected="false" aria-controls="strategyView" data-service="strategy" tabindex="-1">
+            <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14"/></svg>
             <strong>攻略服务</strong>
-            <small>作者缓存、推送目标与更新任务</small>
-          </span>
-          <span class="service-tab-count" id="strategyTabCount">0</span>
-        </button>
-      </nav>
+            <span class="service-tab-count" id="strategyTabCount">0</span>
+          </button>
+        </nav>
+        <button type="button" id="sideJump" class="side-jump">任务与设置 ↓</button>
+      </div>
 
       <main>
         <div class="service-view" id="signinView" role="tabpanel" aria-labelledby="signinTab" data-service-view="signin">
-        <section class="stats-grid" aria-label="签到服务数据概览">
-          <article class="stat-card">
-            <div class="stat-label-row">
-              <span class="stat-label">已绑定用户</span>
-              <span class="stat-symbol" aria-hidden="true">人</span>
-            </div>
-            <strong class="stat-value" id="statUsers">--</strong>
-            <span class="stat-hint" id="statUsersHint">等待数据</span>
-          </article>
-
-          <article class="stat-card">
-            <div class="stat-label-row">
-              <span class="stat-label">蜗牛账号</span>
-              <span class="stat-symbol" aria-hidden="true">号</span>
-            </div>
-            <strong class="stat-value" id="statAccounts">--</strong>
-            <span class="stat-hint">跨用户去重后的账号数</span>
-          </article>
-
-          <article class="stat-card">
-            <div class="stat-label-row">
-              <span class="stat-label">游戏角色</span>
-              <span class="stat-symbol" aria-hidden="true">角</span>
-            </div>
-            <strong class="stat-value" id="statRoles">--</strong>
-            <span class="stat-hint" id="statRolesHint">等待数据</span>
-          </article>
-
-          <article class="stat-card stat-rate-card">
-            <div class="stat-label-row">
-              <span class="stat-label">签到成功率</span>
-              <span class="stat-symbol" aria-hidden="true">签</span>
-            </div>
-            <strong class="stat-value" id="statRate">--</strong>
-            <div class="rate-track" aria-hidden="true"><span id="rateBar"></span></div>
-            <span class="stat-hint" id="statRateHint">尚未产生签到记录</span>
-          </article>
-
-          <article class="stat-card stat-attention">
-            <div class="stat-label-row">
-              <span class="stat-label">需要关注</span>
-              <span class="stat-symbol" aria-hidden="true">!</span>
-            </div>
-            <strong class="stat-value" id="statAttention">--</strong>
-            <span class="stat-hint" id="statAttentionHint">失败与数据异常</span>
-          </article>
-
-          <article class="stat-card">
-            <div class="stat-label-row">
-              <span class="stat-label">网页待处理</span>
-              <span class="stat-symbol" aria-hidden="true">网</span>
-            </div>
-            <strong class="stat-value" id="statPending">--</strong>
-            <span class="stat-hint" id="statPendingHint">等待同步的绑定申请</span>
-          </article>
-        </section>
-
-        <section class="signin-control-grid" aria-label="签到策略与通知">
-          <section class="panel signin-control-panel">
-            <header class="panel-header compact-header">
-              <div>
-                <span class="panel-kicker">GIFT POLICY</span>
-                <h2>礼包领取</h2>
-                <p>统一控制自动签到、手动签到与网页首次签到</p>
+          <section class="stats-grid" aria-label="签到服务数据概览">
+            <article class="stat-card">
+              <div class="stat-label-row">
+                <span class="stat-label">已绑定用户</span>
+                <span class="stat-symbol"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 20v-2a5 5 0 0 0-5-5H7a5 5 0 0 0-5 5v2M12 7a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0M16 4q6 3 0 6m1 4q5 0 5 6"/></svg></span>
               </div>
-              <span class="health-pill" id="signinGiftPill"><i aria-hidden="true"></i>读取中</span>
-            </header>
-            <form class="settings-form" id="signinGiftForm">
-              <label class="form-field" for="signinGiftMode">
-                <span>领取类型</span>
-                <select id="signinGiftMode" name="claim_mode">
-                  <option value="all">全部可领取礼包</option>
-                  <option value="none">不自动领取</option>
-                </select>
-                <small>选择“全部”后，各签到入口会在执行时领取当前可领的活动礼包。</small>
-              </label>
-              <p class="form-hint" id="signinGiftHint" role="alert" hidden></p>
-              <div class="settings-actions">
-                <button class="button primary compact-button" id="saveSigninGiftBtn" type="submit">保存礼包策略</button>
+              <strong class="stat-value" id="statUsers">--</strong>
+              <span class="stat-hint" id="statUsersHint">等待数据</span>
+            </article>
+
+            <article class="stat-card">
+              <div class="stat-label-row">
+                <span class="stat-label">蜗牛账号</span>
+                <span class="stat-symbol"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 4h16q2 0 2 2v12q0 2-2 2H4q-2 0-2-2V6q0-2 2-2M11 10a2.5 2.5 0 1 1-5 0 2.5 2.5 0 1 1 5 0M5 16q3-5 7 0m3-7h4m-4 5h3"/></svg></span>
               </div>
-            </form>
-            <p class="panel-footnote">每日定时签到仍按原计划执行；此设置只决定是否领取礼包。</p>
+              <strong class="stat-value" id="statAccounts">--</strong>
+              <span class="stat-hint">已跨用户去重</span>
+            </article>
+
+            <article class="stat-card">
+              <div class="stat-label-row">
+                <span class="stat-label">游戏角色</span>
+                <span class="stat-symbol"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="m12 3 10 5-10 5L2 8zM2 12l10 5 10-5M2 16l10 5 10-5"/></svg></span>
+              </div>
+              <strong class="stat-value" id="statRoles">--</strong>
+              <span class="stat-hint" id="statRolesHint">等待数据</span>
+            </article>
+
+            <article class="stat-card stat-rate-card">
+              <div class="stat-label-row">
+                <span class="stat-label">签到成功率</span>
+                <span class="stat-symbol"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-9-9m-4 9 4 4 9-11"/></svg></span>
+              </div>
+              <strong class="stat-value" id="statRate">--</strong>
+              <div class="rate-track" aria-hidden="true"><span id="rateBar"></span></div>
+              <span class="stat-hint" id="statRateHint">尚未产生签到记录</span>
+            </article>
+
+            <article class="stat-card stat-attention">
+              <button type="button" id="attentionShortcut" aria-label="筛选需关注用户" aria-controls="userList" disabled></button>
+              <div class="stat-label-row">
+                <span class="stat-label">异常角色</span>
+                <span class="stat-symbol"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M10 4Q12 1 14 4l8 14q1 3-2 3H4q-3 0-2-3zM12 9v5m0 3v.1"/></svg></span>
+              </div>
+              <strong class="stat-value" id="statAttention">--</strong>
+              <span class="stat-hint" id="statAttentionHint">失败与数据异常</span>
+            </article>
+
+            <article class="stat-card">
+              <div class="stat-label-row">
+                <span class="stat-label">网页待处理</span>
+                <span class="stat-symbol"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 14l4-10h12l4 10v6H2zM2 14h6l2 3h4l2-3h6M12 3v8m-3-3 3 3 3-3"/></svg></span>
+              </div>
+              <strong class="stat-value" id="statPending">--</strong>
+              <span class="stat-hint" id="statPendingHint">等待同步的绑定申请</span>
+            </article>
           </section>
 
-          <section class="panel signin-control-panel signin-notification-panel">
-            <header class="panel-header compact-header">
-              <div>
-                <span class="panel-kicker">SIGN-IN NOTICES</span>
-                <h2>签到通知</h2>
-                <p>控制定时签到汇总与推送目标</p>
-              </div>
-              <div class="panel-tools">
-                <span class="count-badge" id="signinTargetCount">0</span>
-                <button class="button ghost compact-button" id="addSigninTargetBtn" type="button">新增目标</button>
-              </div>
-            </header>
-            <form class="settings-form" id="signinNotificationForm">
-              <div class="setting-toggle-list">
-                <label class="setting-toggle" for="signinNotifyEnabled">
-                  <span class="setting-toggle-copy">
-                    <strong>启用签到汇总通知</strong>
-                    <small>关闭后仍正常签到，只是不发送汇总消息。</small>
-                  </span>
-                  <input id="signinNotifyEnabled" type="checkbox" />
-                </label>
-                <label class="setting-toggle" for="signinNotifyImage">
-                  <span class="setting-toggle-copy">
-                    <strong>附带当天奖励图片</strong>
-                    <small>发送汇总时附加插件内置的星期奖励配图。</small>
-                  </span>
-                  <input id="signinNotifyImage" type="checkbox" />
-                </label>
-              </div>
-              <label class="form-field" for="signinDetailMode">
-                <span>汇总明细</span>
-                <select id="signinDetailMode" name="detail_mode">
-                  <option value="issues_overview">异常 + 用户概览</option>
-                  <option value="issues_only">仅异常</option>
-                  <option value="full">完整角色明细</option>
-                </select>
-                <small>异常优先展示；完整明细会自动分页，不会合并为单条超长消息。</small>
-              </label>
-              <p class="form-hint" id="signinNotificationHint" role="alert" hidden></p>
-              <div class="settings-actions">
-                <button class="button primary compact-button" id="saveSigninNotificationBtn" type="submit">保存通知设置</button>
-              </div>
-            </form>
-            <div class="subsection-heading signin-target-heading">
-              <h3>通知目标</h3>
-              <span>群聊或私聊</span>
-            </div>
-            <div class="strategy-push-list signin-target-list" id="signinTargetList" aria-live="polite">
-              <div class="empty-inline">正在读取签到通知目标…</div>
-            </div>
-            <p class="panel-footnote">目标保存在原有 <code>push_datas/sign.json</code>，旧群聊配置继续有效。</p>
-          </section>
-        </section>
-
-        <section class="content-grid">
-          <section class="panel users-panel">
-            <header class="panel-header">
-              <div>
-                <span class="panel-kicker">BINDINGS</span>
-                <h2>用户绑定</h2>
-                <p id="userSummary">正在读取用户数据…</p>
-              </div>
-              <div class="panel-tools">
-                <span class="live-pill" id="mutationPill"><i aria-hidden="true"></i>读取中</span>
-                <button class="button ghost compact-button" id="syncBtn" type="button">
-                  <svg viewBox="0 0 24 24" aria-hidden="true">
-                    <path d="M12 3v12"></path>
-                    <path d="m7 10 5 5 5-5"></path>
-                    <path d="M5 21h14"></path>
-                  </svg>
-                  <span>同步网页申请</span>
-                </button>
-                <button class="button primary compact-button" id="addBindingBtn" type="button">
-                  <svg viewBox="0 0 24 24" aria-hidden="true">
-                    <path d="M12 5v14"></path>
-                    <path d="M5 12h14"></path>
-                  </svg>
-                  <span>新增官服绑定</span>
-                </button>
-              </div>
-            </header>
-
-            <div class="toolbar">
-              <label class="search-field" for="searchInput">
-                <svg viewBox="0 0 24 24" aria-hidden="true">
-                  <circle cx="11" cy="11" r="7"></circle>
-                  <path d="m20 20-4-4"></path>
-                </svg>
-                <input id="searchInput" type="search" placeholder="搜索 QQ、状态或数量" autocomplete="off" />
-                <kbd>/</kbd>
-              </label>
-
-              <div class="filter-pills" id="filterPills" role="group" aria-label="按状态筛选">
-                <button type="button" class="filter-pill is-active" data-filter="all">全部 <span id="countAll">0</span></button>
-                <button type="button" class="filter-pill" data-filter="healthy">正常 <span id="countHealthy">0</span></button>
-                <button type="button" class="filter-pill" data-filter="attention">需关注 <span id="countAttention">0</span></button>
-                <button type="button" class="filter-pill" data-filter="pending">处理中 <span id="countPending">0</span></button>
-                <button type="button" class="filter-pill" data-filter="unknown">未签到 <span id="countUnknown">0</span></button>
-              </div>
-            </div>
-
-            <div class="user-table">
-              <div class="user-table-head" aria-hidden="true">
-                <span>用户</span>
-                <span>绑定</span>
-                <span>签到</span>
-                <span>状态</span>
-                <span>最近更新</span>
-                <span></span>
-              </div>
-              <div class="user-list" id="userList" aria-live="polite">
-                <div class="skeleton-row"><span></span><span></span><span></span><span></span><span></span></div>
-                <div class="skeleton-row"><span></span><span></span><span></span><span></span><span></span></div>
-                <div class="skeleton-row"><span></span><span></span><span></span><span></span><span></span></div>
-                <div class="skeleton-row"><span></span><span></span><span></span><span></span><span></span></div>
-              </div>
-            </div>
-          </section>
-
-          <aside class="side-column">
-            <section class="panel pending-panel">
-              <header class="panel-header compact-header">
+          <section class="content-grid">
+            <section class="panel users-panel">
+              <header class="panel-header">
                 <div>
-                  <span class="panel-kicker">WEB REQUESTS</span>
-                  <h2>网页申请</h2>
-                  <p id="pendingSummary">尚未读取队列</p>
+                  <h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M15 20v-2a5 5 0 0 0-5-5H7a5 5 0 0 0-5 5v2M12 7a3.5 3.5 0 1 1-7 0 3.5 3.5 0 1 1 7 0M16 4q6 3 0 6m1 4q5 0 5 6"/></svg>用户绑定</h2>
+                  <p id="userSummary">正在读取用户数据…</p>
                 </div>
-                <span class="count-badge" id="pendingCount">0</span>
+                <div class="panel-tools">
+                  <span class="live-pill" id="mutationPill"><i aria-hidden="true"></i>读取中</span>
+                  <button class="button ghost compact-button" id="syncBtn" type="button">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="M12 3v12"></path>
+                      <path d="m7 10 5 5 5-5"></path>
+                      <path d="M5 21h14"></path>
+                    </svg>
+                    <span>同步申请</span>
+                  </button>
+                  <button class="button primary compact-button" id="addBindingBtn" type="button">
+                    <svg viewBox="0 0 24 24" aria-hidden="true">
+                      <path d="M12 5v14"></path>
+                      <path d="M5 12h14"></path>
+                    </svg>
+                    <span>新增绑定</span>
+                  </button>
+                </div>
               </header>
 
-              <div class="pending-metrics">
-                <div><strong id="pendingRoles">--</strong><span>待处理角色</span></div>
-                <div><strong id="pendingDue">--</strong><span>已到处理时间</span></div>
-                <div><strong id="pendingExpired">--</strong><span>已过期</span></div>
-              </div>
+              <div class="toolbar">
+                <label class="search-field" for="searchInput">
+                  <svg viewBox="0 0 24 24" aria-hidden="true">
+                    <circle cx="11" cy="11" r="7"></circle>
+                    <path d="m20 20-4-4"></path>
+                  </svg>
+                  <input id="searchInput" aria-label="搜索绑定用户" type="search" placeholder="搜索 QQ、状态或数量" autocomplete="off" />
+                  <kbd>/</kbd>
+                </label>
 
-              <div class="stack-list compact-list" id="pendingList">
-                <div class="empty-inline">正在读取网页暂存队列…</div>
-              </div>
-              <p class="panel-footnote">插件每 5 秒自动拉取并处理即时申请；也可使用右上角按钮立即同步。</p>
-            </section>
-
-            <section class="panel runtime-panel">
-              <header class="panel-header compact-header">
-                <div>
-                  <span class="panel-kicker">RUNTIME</span>
-                  <h2>运行状态</h2>
-                  <p>调度器与功能配置检查</p>
+                <div class="filter-pills" id="filterPills" role="group" aria-label="按状态筛选">
+                  <button type="button" class="filter-pill is-active" data-filter="all">全部 <span id="countAll">0</span></button>
+                  <button type="button" class="filter-pill" data-filter="healthy">正常 <span id="countHealthy">0</span></button>
+                  <button type="button" class="filter-pill" data-filter="attention">需关注 <span id="countAttention">0</span></button>
+                  <button type="button" class="filter-pill" data-filter="pending">处理中 <span id="countPending">0</span></button>
+                  <button type="button" class="filter-pill" data-filter="unknown">未签到 <span id="countUnknown">0</span></button>
                 </div>
-                <span class="health-pill" id="schedulerPill"><i aria-hidden="true"></i>读取中</span>
-              </header>
-
-              <div class="check-list" id="runtimeChecks"></div>
-
-              <div class="subsection-heading">
-                <h3>定时任务</h3>
-                <span id="jobCount">0 项</span>
-              </div>
-              <div class="job-list" id="jobList">
-                <div class="empty-inline">正在读取定时任务…</div>
               </div>
 
-              <div class="progress-card" id="autoSignProgress" hidden></div>
+              <div class="user-table">
+                <div class="user-table-head" aria-hidden="true">
+                  <span>用户</span>
+                  <span>绑定</span>
+                  <span>签到</span>
+                  <span>状态</span>
+                  <span>最近更新</span>
+                  <span></span>
+                </div>
+                <div class="user-list" id="userList" aria-live="polite">
+                  <div class="skeleton-row"><span></span><span></span><span></span><span></span><span></span></div>
+                  <div class="skeleton-row"><span></span><span></span><span></span><span></span><span></span></div>
+                  <div class="skeleton-row"><span></span><span></span><span></span><span></span><span></span></div>
+                  <div class="skeleton-row"><span></span><span></span><span></span><span></span><span></span></div>
+                </div>
+              </div>
             </section>
-          </aside>
-        </section>
+
+            <aside class="side-column" tabindex="-1" aria-label="签到任务与设置">
+              <section class="panel runtime-panel">
+                <header class="panel-header compact-header">
+                  <div>
+                    <h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>运行状态</h2>
+                  </div>
+                  <span class="health-pill" id="schedulerPill"><i aria-hidden="true"></i>读取中</span>
+                </header>
+
+                <div class="check-list" id="runtimeChecks"></div>
+
+                <div class="subsection-heading">
+                  <h3>定时任务</h3>
+                  <span id="jobCount">0 项</span>
+                </div>
+                <div class="job-list" id="jobList">
+                  <div class="empty-inline">正在读取定时任务…</div>
+                </div>
+
+                <div class="progress-card" id="autoSignProgress" hidden></div>
+              </section>
+              <section class="panel pending-panel">
+                <header class="panel-header compact-header">
+                  <div>
+                    <h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 14l4-10h12l4 10v6H2zM2 14h6l2 3h4l2-3h6M12 3v8m-3-3 3 3 3-3"/></svg>网页申请</h2>
+                    <p id="pendingSummary">尚未读取队列</p>
+                  </div>
+                  <span class="count-badge" id="pendingCount">0</span>
+                </header>
+
+                <div class="pending-metrics">
+                  <div><strong id="pendingRoles">--</strong><span>待处理角色</span></div>
+                  <div><strong id="pendingDue">--</strong><span>已到处理时间</span></div>
+                  <div><strong id="pendingExpired">--</strong><span>已过期</span></div>
+                </div>
+
+                <div class="stack-list compact-list" id="pendingList">
+                  <div class="empty-inline">正在读取网页暂存队列…</div>
+                </div>
+                <p class="panel-footnote">即时申请每 5 秒自动拉取，也可点击「同步申请」。</p>
+              </section>
+
+              <details class="panel preferences">
+                <summary><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 11v10h16V11M2 7h20v4H2zM12 7v14M12 7Q3 8 6 3Q9 0 12 7Q15 0 18 3Q21 8 12 7"/></svg>礼包领取<span class="health-pill" id="signinGiftPill">读取中</span></summary>
+                <form class="settings-form" id="signinGiftForm">
+                  <label class="form-field" for="signinGiftMode">
+                    <span>领取类型</span>
+                    <select id="signinGiftMode" name="claim_mode">
+                      <option value="all">全部可领取礼包</option>
+                      <option value="none">不自动领取</option>
+                    </select>
+                    <small>选择“全部”后，各签到入口会在执行时领取当前可领的活动礼包。</small>
+                  </label>
+                  <p class="form-hint" id="signinGiftHint" role="alert" hidden></p>
+                  <div class="settings-actions">
+                    <button class="button primary compact-button" id="saveSigninGiftBtn" type="submit">保存礼包策略</button>
+                  </div>
+                </form>
+                <p class="panel-footnote">每日定时签到仍按原计划执行；此设置只决定是否领取礼包。</p>
+              </details>
+              <details class="panel preferences">
+                <summary><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17q2-3 2-8a6 6 0 0 1 12 0q0 5 2 8zM10 20q2 3 4 0"/></svg>签到通知<span id="notifySummary">读取中</span><span class="count-badge" id="signinTargetCount">0</span></summary>
+                <form class="settings-form" id="signinNotificationForm">
+                  <div class="setting-toggle-list">
+                    <label class="setting-toggle" for="signinNotifyEnabled">
+                      <span class="setting-toggle-copy">
+                        <strong>启用签到汇总通知</strong>
+                        <small>关闭后仍正常签到，只是不发送汇总消息。</small>
+                      </span>
+                      <input id="signinNotifyEnabled" type="checkbox" />
+                    </label>
+                    <label class="setting-toggle" for="signinNotifyImage">
+                      <span class="setting-toggle-copy">
+                        <strong>附带当天奖励图片</strong>
+                        <small>发送汇总时附加插件内置的星期奖励配图。</small>
+                      </span>
+                      <input id="signinNotifyImage" type="checkbox" />
+                    </label>
+                  </div>
+                  <label class="form-field" for="signinDetailMode">
+                    <span>汇总明细</span>
+                    <select id="signinDetailMode" name="detail_mode">
+                      <option value="issues_overview">异常 + 用户概览</option>
+                      <option value="issues_only">仅异常</option>
+                      <option value="full">完整角色明细</option>
+                    </select>
+                    <small>异常优先展示；完整明细会自动分页，不会合并为单条超长消息。</small>
+                  </label>
+                  <p class="form-hint" id="signinNotificationHint" role="alert" hidden></p>
+                  <div class="settings-actions">
+                    <button class="button primary compact-button" id="saveSigninNotificationBtn" type="submit">保存通知设置</button>
+                  </div>
+                </form>
+                <div class="subsection-heading signin-target-heading">
+                  <h3>通知目标</h3>
+                  <button class="button ghost compact-button" id="addSigninTargetBtn" type="button">新增目标</button>
+                </div>
+                <div class="strategy-push-list signin-target-list" id="signinTargetList" aria-live="polite">
+                  <div class="empty-inline">正在读取签到通知目标…</div>
+                </div>
+                <p class="panel-footnote">支持群聊和私聊目标，旧群聊配置继续有效。</p>
+              </details>
+            </aside>
+          </section>
         </div>
 
         <div class="service-view" id="strategyView" role="tabpanel" aria-labelledby="strategyTab" data-service-view="strategy" hidden>
@@ -332,10 +304,10 @@
             <div class="setting-toggle-list">
               <label class="setting-toggle" for="strategyServiceToggle">
                 <span class="setting-toggle-copy">
-                  <strong>启用攻略服务</strong>
+                  <strong>启用攻略服务 <span class="health-pill" id="strategyHealthPill"><i aria-hidden="true"></i>读取中</span></strong>
                   <small id="strategyServiceHint">关闭后「最强蜗牛」作者管理、搜索攻略、攻略推送与更新任务统一停用，机器人只回复暂停提示。</small>
                 </span>
-                <input id="strategyServiceToggle" type="checkbox" />
+                <input id="strategyServiceToggle" type="checkbox" disabled />
               </label>
             </div>
           </section>
@@ -343,7 +315,7 @@
             <article class="stat-card">
               <div class="stat-label-row">
                 <span class="stat-label">已保存作者</span>
-                <span class="stat-symbol" aria-hidden="true">作</span>
+                <span class="stat-symbol"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 20h15M4 16l1-4 10-10 4 4L9 16l-5 1zM13 4l4 4"/></svg></span>
               </div>
               <strong class="stat-value" id="strategyStatAuthors">--</strong>
               <span class="stat-hint" id="strategyStatAuthorsHint">等待数据</span>
@@ -352,7 +324,7 @@
             <article class="stat-card">
               <div class="stat-label-row">
                 <span class="stat-label">缓存文章</span>
-                <span class="stat-symbol" aria-hidden="true">文</span>
+                <span class="stat-symbol"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M5 2h9l5 5v15H5zM14 2v6h5M9 12h6m-6 5h5"/></svg></span>
               </div>
               <strong class="stat-value" id="strategyStatArticles">--</strong>
               <span class="stat-hint" id="strategyStatArticlesHint">本地可检索文章数</span>
@@ -361,7 +333,7 @@
             <article class="stat-card">
               <div class="stat-label-row">
                 <span class="stat-label">推送目标</span>
-                <span class="stat-symbol" aria-hidden="true">推</span>
+                <span class="stat-symbol"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10 21 3l-6 18-4-8zM11 13 21 3"/></svg></span>
               </div>
               <strong class="stat-value" id="strategyStatTargets">--</strong>
               <span class="stat-hint" id="strategyStatTargetsHint">攻略更新推送会话</span>
@@ -370,7 +342,7 @@
             <article class="stat-card">
               <div class="stat-label-row">
                 <span class="stat-label">更新任务</span>
-                <span class="stat-symbol" aria-hidden="true">更</span>
+                <span class="stat-symbol"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0M12 7v5l4 2"/></svg></span>
               </div>
               <strong class="stat-value stat-value-text" id="strategyStatJob">--</strong>
               <span class="stat-hint" id="strategyStatJobHint">等待读取任务状态</span>
@@ -381,8 +353,7 @@
             <section class="panel strategy-panel">
               <header class="panel-header">
                 <div>
-                  <span class="panel-kicker">STRATEGY AUTHORS</span>
-                  <h2>作者与文章缓存</h2>
+                  <h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M12 6Q7 3 2 5v14q5-2 10 1 5-3 10-1V5q-5-2-10 1v14"/></svg>作者与文章缓存</h2>
                   <p id="strategyAuthorSummary">正在读取攻略作者缓存…</p>
                 </div>
                 <div class="panel-tools">
@@ -397,8 +368,11 @@
                 </div>
               </header>
 
+              <label class="search-field author-search"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M18 10a7.5 7.5 0 1 1-15 0 7.5 7.5 0 1 1 15 0m-2 6 5 5"/></svg>
+                <input id="authorSearch" type="search" aria-label="按名称搜索作者" placeholder="搜索作者名称" autocomplete="off" />
+              </label>
               <div class="strategy-note">
-                作者名称、fakeid 与本地文章缓存可在此维护；fakeid 不会回显，编辑时留空保持不变。攻略服务地址与认证密钥仍在 AstrBot 插件配置中设置。
+                绑定或补录公开攻略，请使用管理员命令「最强蜗牛 作者添加 &lt;公开合集或文章链接&gt;」。
               </div>
 
               <div class="strategy-author-list" id="strategyAuthorList" aria-live="polite">
@@ -407,15 +381,12 @@
               </div>
             </section>
 
-            <aside class="side-column strategy-side-column">
+            <aside class="side-column strategy-side-column" tabindex="-1" aria-label="攻略任务与推送">
               <section class="panel runtime-panel">
                 <header class="panel-header compact-header">
                   <div>
-                    <span class="panel-kicker">STRATEGY RUNTIME</span>
-                    <h2>攻略服务状态</h2>
-                    <p>配置与更新任务检查</p>
+                    <h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M2 12h5l3-8 4 16 3-8h5"/></svg>攻略服务状态</h2>
                   </div>
-                  <span class="health-pill" id="strategyHealthPill"><i aria-hidden="true"></i>读取中</span>
                 </header>
 
                 <div class="check-list" id="strategyChecks"></div>
@@ -432,8 +403,7 @@
               <section class="panel push-panel">
                 <header class="panel-header compact-header">
                   <div>
-                    <span class="panel-kicker">PUSH TARGETS</span>
-                    <h2>推送目标</h2>
+                    <h2><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 10 21 3l-6 18-4-8zM11 13 21 3"/></svg>推送目标</h2>
                     <p id="strategyPushSummary">尚未读取推送目标</p>
                   </div>
                   <div class="panel-tools">
@@ -457,8 +427,8 @@
       </main>
 
       <footer class="page-footer">
-        <span>敏感信息已脱敏展示</span>
-        <span>绑定操作仅对已登录的 AstrBot 管理员开放，请求头与密钥不会发送到管理页</span>
+        <span>管理员视图：角色详情展示完整手机号与角色 ID</span>
+        <span>管理页与接口仅对已登录的 AstrBot 管理员开放，请求头与密钥不会发送到管理页</span>
       </footer>
     </div>
 
@@ -466,7 +436,6 @@
     <aside class="user-drawer" id="userDrawer" role="dialog" aria-modal="true" aria-labelledby="drawerTitle" hidden>
       <header class="drawer-header">
         <div>
-          <span class="panel-kicker">USER DETAIL</span>
           <h2 id="drawerTitle">用户详情</h2>
           <p id="drawerSubtitle">正在读取…</p>
         </div>
@@ -479,7 +448,6 @@
     <section class="binding-dialog" id="bindingDialog" role="dialog" aria-modal="true" aria-labelledby="bindingDialogTitle" hidden>
       <header class="dialog-header">
         <div>
-          <span class="panel-kicker">BINDING EDITOR</span>
           <h2 id="bindingDialogTitle">新增官服绑定</h2>
           <p id="bindingDialogSubtitle">填写官服账号与角色信息后保存；渠道服请通过网页提交</p>
         </div>
@@ -526,7 +494,6 @@
     <section class="binding-dialog" id="strategyDialog" role="dialog" aria-modal="true" aria-labelledby="strategyDialogTitle" hidden>
       <header class="dialog-header">
         <div>
-          <span class="panel-kicker">STRATEGY EDITOR</span>
           <h2 id="strategyDialogTitle">新增攻略作者</h2>
           <p id="strategyDialogSubtitle">填写公众号作者信息后保存</p>
         </div>
@@ -538,11 +505,6 @@
             <span>作者名称 <em>*</em></span>
             <input id="strategyAuthorName" name="author_name" type="text" autocomplete="off" maxlength="40" placeholder="例如：最强蜗牛" required />
             <small>支持中文、字母、数字与空格，不能包含路径分隔符</small>
-          </label>
-          <label class="form-field" for="strategyAuthorFakeid">
-            <span>作者 fakeid <em id="strategyFakeidRequired">*</em></span>
-            <input id="strategyAuthorFakeid" name="fakeid" type="password" autocomplete="new-password" maxlength="128" placeholder="公众号唯一标识" />
-            <small id="strategyFakeidHint">仅写入插件 KV，不会在页面或快照中回显</small>
           </label>
         </div>
 
@@ -561,7 +523,7 @@
           </label>
           <label class="form-field form-field-wide" for="strategyPushTarget">
             <span>群号或用户号 <em>*</em></span>
-            <input id="strategyPushTarget" name="target" type="text" autocomplete="off" maxlength="128" placeholder="例如：123456789" />
+            <input id="strategyPushTarget" name="target" type="text" autocomplete="off" maxlength="128" placeholder="填入群号或用户号" />
             <small>保存后会组合为“平台:会话类型:标识”，不能包含空白或冒号</small>
           </label>
         </div>
@@ -578,7 +540,6 @@
     <section class="binding-dialog" id="signinPushDialog" role="dialog" aria-modal="true" aria-labelledby="signinPushDialogTitle" hidden>
       <header class="dialog-header">
         <div>
-          <span class="panel-kicker">SIGN-IN NOTICE</span>
           <h2 id="signinPushDialogTitle">新增通知目标</h2>
           <p id="signinPushDialogSubtitle">填写接收签到汇总的会话信息</p>
         </div>
@@ -600,7 +561,7 @@
           </label>
           <label class="form-field form-field-wide" for="signinPushTarget">
             <span>群号或用户号 <em>*</em></span>
-            <input id="signinPushTarget" name="target" type="text" autocomplete="off" maxlength="128" placeholder="例如：123456789" required />
+            <input id="signinPushTarget" name="target" type="text" autocomplete="off" maxlength="128" placeholder="填入群号或用户号" required />
             <small>保存后会组合为“平台:会话类型:标识”，不能包含空白或冒号</small>
           </label>
         </div>
@@ -616,7 +577,6 @@
     <section class="binding-dialog articles-dialog" id="articlesDialog" role="dialog" aria-modal="true" aria-labelledby="articlesDialogTitle" hidden>
       <header class="dialog-header">
         <div>
-          <span class="panel-kicker">ARTICLE CACHE</span>
           <h2 id="articlesDialogTitle">作者文章</h2>
           <p id="articlesDialogSubtitle">正在读取本地文章缓存…</p>
         </div>
@@ -645,7 +605,7 @@
     </section>
 
     <div class="toast-layer" id="toastLayer" aria-live="polite" aria-atomic="true"></div>
-    <script type="module" src="./app.js?v=1.16.9"></script>
+    <script type="module" src="./app.js?v=1.17.4"></script>
   </body>
 </html>
 
