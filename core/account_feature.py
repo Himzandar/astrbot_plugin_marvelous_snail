@@ -4,6 +4,7 @@ import random
 import time
 from collections.abc import Callable
 from datetime import datetime
+from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
@@ -1351,7 +1352,8 @@ class AccountFeatureMixin(AccountFeatureBase):
                     state = str(record.get("gift_state", "not_attempted"))
                     if state in gift_counts:
                         gift_counts[state] += 1
-                summary_text = build_signin_summary(
+                render_summary = partial(
+                    build_signin_summary,
                     records=run_records,
                     users=user_records,
                     stats={
@@ -1372,7 +1374,7 @@ class AccountFeatureMixin(AccountFeatureBase):
                     # 汇总直接发文本，不再渲染成图片。
                     markdown=False,
                 )
-                summary_text += (
+                binding_notice = (
                     "\n\n账号绑定已恢复。"
                     "每日定时签到执行期间，插件与网页会临时暂停新增账号绑定。"
                 )
@@ -1381,16 +1383,28 @@ class AccountFeatureMixin(AccountFeatureBase):
                     if notification_settings.get("include_reward_image", True)
                     else None
                 )
-                results = await self._send_signin_summary_to_targets(
-                    push_targets,
-                    summary_text,
-                    reward_image_path=reward_image_path,
-                )
-                for push_target, sent in results.items():
-                    if sent:
-                        logger.info(f"已发送定时签到汇总到 {push_target}")
-                    else:
-                        logger.error(f"发送定时签到汇总到 {push_target} 失败")
+                # 只向明确的私聊目标发送原有明细，其他会话按群聊处理。
+                audiences: dict[bool, list[str]] = {}
+                for target in dict.fromkeys(push_targets):
+                    parts = target.split(":", 2)
+                    private = (
+                        len(parts) == 3
+                        and parts[1] == PlatformMessageType.FRIEND_MESSAGE.value
+                        and bool(parts[0] and parts[2])
+                    )
+                    audiences.setdefault(private, []).append(target)
+                for private, targets in audiences.items():
+                    summary_text = (
+                        render_summary(group_safe=not private) + binding_notice
+                    )
+                    results = await self._send_signin_summary_to_targets(
+                        targets,
+                        summary_text,
+                        reward_image_path=reward_image_path,
+                    )
+                    logger.info(
+                        f"定时签到汇总推送完成，成功 {sum(results.values())}/{len(targets)}"
+                    )
             elif not notification_settings.get("enabled", True):
                 logger.info("签到汇总通知已关闭，已跳过汇总消息发送")
             elif not push_targets:
