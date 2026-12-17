@@ -16,6 +16,12 @@ REPO = "https://github.com/Himzandar/astrbot_plugin_marvelous_snail"
 class DailySummaryTest(unittest.IsolatedAsyncioTestCase):
     def test_public_details_and_links(self):
         """群聊各明细模式都只发布白名单状态及固定项目链接。"""
+        from astrbot_plugin_marvelous_snail.core.plugin_base import (
+            SIGNIN_SUMMARY_MAX_LINES,
+            SIGNIN_SUMMARY_TEXT_MAX_CHARS,
+            MarvelousSnailPluginBase,
+        )
+
         qq = "9" * 8
         marker = "private-example"
         records = [
@@ -42,19 +48,25 @@ class DailySummaryTest(unittest.IsolatedAsyncioTestCase):
                     detail_mode=mode,
                     markdown=False,
                     group_safe=True,
+                    include_binding_notice=True,
                 )
                 self.assertNotIn(qq, text)
                 self.assertNotIn(marker, text)
                 self.assertIn("QQ ***999 · 角色 1", text)
                 self.assertIn("签到失败 · 礼包失败", text)
-                self.assertIn("Star", text)
-                self.assertIn("公开反馈", text)
-                lines = text.splitlines()
-                self.assertEqual(
-                    [line for line in lines if "https://" in line],
-                    [REPO, REPO + "/issues"],
+                self.assertEqual(text.count("https://"), 1)
+                self.assertEqual(text.count("Star"), 1)
+                chunks = MarvelousSnailPluginBase._split_markdown_chunks(
+                    Mock(),
+                    text,
+                    SIGNIN_SUMMARY_MAX_LINES,
+                    SIGNIN_SUMMARY_TEXT_MAX_CHARS,
                 )
-                self.assertLess(lines.index(REPO + "/issues"), 20)
+                self.assertGreater(len(chunks), 1)
+                self.assertEqual(
+                    chunks[-1].splitlines()[-1], f"⭐ 欢迎点 Star、提建议！ {REPO}"
+                )
+                self.assertLess(text.index("账号绑定已恢复"), text.index("Star"))
         self.assertEqual(records[0]["role"], marker)
         self.assertEqual(users[0]["qq"], qq)
 
@@ -85,8 +97,8 @@ class DailySummaryTest(unittest.IsolatedAsyncioTestCase):
         for call in send.await_args_list:
             targets, body = call.args
             self.assertIn("账号绑定已恢复", body)
-            self.assertEqual(body.splitlines().count(REPO), 1)
-            self.assertEqual(body.splitlines().count(REPO + "/issues"), 1)
+            self.assertEqual(body.count("https://"), 1)
+            self.assertTrue(body.endswith(f"⭐ 欢迎点 Star、提建议！ {REPO}"))
             for target in targets:
                 self.assertNotIn(target, delivered)
                 delivered[target] = body

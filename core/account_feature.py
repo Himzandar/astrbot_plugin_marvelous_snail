@@ -1371,12 +1371,8 @@ class AccountFeatureMixin(AccountFeatureBase):
                     detail_mode=str(
                         notification_settings.get("detail_mode", "issues_overview")
                     ),
-                    # 汇总直接发文本，不再渲染成图片。
                     markdown=False,
-                )
-                binding_notice = (
-                    "\n\n账号绑定已恢复。"
-                    "每日定时签到执行期间，插件与网页会临时暂停新增账号绑定。"
+                    include_binding_notice=True,
                 )
                 reward_image_path = (
                     self._get_today_reward_image_path()
@@ -1394,9 +1390,7 @@ class AccountFeatureMixin(AccountFeatureBase):
                     )
                     audiences.setdefault(private, []).append(target)
                 for private, targets in audiences.items():
-                    summary_text = (
-                        render_summary(group_safe=not private) + binding_notice
-                    )
+                    summary_text = render_summary(group_safe=not private)
                     results = await self._send_signin_summary_to_targets(
                         targets,
                         summary_text,

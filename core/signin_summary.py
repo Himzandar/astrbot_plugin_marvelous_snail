@@ -300,6 +300,7 @@ def build_signin_summary(
     generated_at: float | None = None,
     markdown: bool = True,
     group_safe: bool = False,
+    include_binding_notice: bool = False,
 ) -> str:
     """生成签到汇总文本。
 
@@ -309,6 +310,7 @@ def build_signin_summary(
         stats: 运行统计。
         detail_mode: 明细模式（issues_overview / issues_only / full）。
         generated_at: 生成时间戳，默认当前时间。
+        include_binding_notice: 是否在末尾的项目链接前提示绑定已恢复。
         group_safe: 群聊只输出尾号、序号和预定义状态，不转发外部文本。
         markdown: 为真时输出 Markdown 标题；为假时输出适合直接发群的【】标题。
     Returns:
@@ -332,11 +334,6 @@ def build_signin_summary(
         "",
         heading("运行汇总", 2),
         *_format_stats(stats),
-        "",
-        "⭐ 喜欢这个插件？欢迎去 GitHub 点个 Star！",
-        PROJECT_URL,
-        "💬 有建议或问题？欢迎留言，公开反馈请勿附上个人信息。",
-        f"{PROJECT_URL}/issues",
     ]
 
     if group_safe:
@@ -387,4 +384,12 @@ def build_signin_summary(
         else:
             lines.append("- 本次没有可展示的角色记录")
 
+    if include_binding_notice:
+        lines.extend(
+            [
+                "",
+                "账号绑定已恢复。每日定时签到执行期间，插件与网页会临时暂停新增账号绑定。",
+            ]
+        )
+    lines.extend(["", f"⭐ 欢迎点 Star、提建议！ {PROJECT_URL}"])
     return "\n".join(lines).strip()

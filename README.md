@@ -377,7 +377,7 @@ data/plugin_data/astrbot_plugin_marvelous_snail/
 
 ## 每日签到推送与反馈
 
-已开启的签到汇总在运行统计下方附带一次[项目主页](https://github.com/Himzandar/astrbot_plugin_marvelous_snail)和[建议与问题反馈](https://github.com/Himzandar/astrbot_plugin_marvelous_snail/issues)链接。欢迎点 Star 或提出改进建议。链接固定，不含账号或群聊参数，不会自动提交反馈。
+已开启的签到汇总仅在正文末尾附上一句邀请和一个[项目主页](https://github.com/Himzandar/astrbot_plugin_marvelous_snail)链接。欢迎点 Star、提建议。链接不含账号或群聊参数，公开反馈时请勿附上个人信息。
 
 群内汇总用 QQ 后三位和本轮角色序号标记状态，尾号可能重复。异常详情请由管理员在管理页核对。私聊通知保留原有明细，请仅配置可信接收人。GitHub Issues 公开可见，请勿粘贴签到明细、个人资料、凭据或未经脱敏的截图。
 
