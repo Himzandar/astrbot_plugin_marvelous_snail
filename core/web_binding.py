@@ -143,6 +143,8 @@ class WebBindingMixin:
                 request = session.get if method.upper() == "GET" else session.post
                 async with request(url, headers=headers, json=json_body) as response:
                     body = await response.text()
+                    if endpoint == "ack" and response.status == 409:
+                        return {"ok": False, "stale": True}
                     if response.status >= 400:
                         logger.warning(
                             f"网页绑定接口 {endpoint} 返回 HTTP {response.status}: "
@@ -267,6 +269,8 @@ class WebBindingMixin:
             raise ValueError("QQ 格式无效")
         if not request_id:
             raise ValueError("缺少 request_id")
+        if item.get("submission_version", request_id) != request_id:
+            raise ValueError("网页提交版本不一致")
         if expires_at <= int(time.time()):
             raise ValueError("网页数据已过期")
         created_at = int(item.get("created_at", time.time()) or time.time())
@@ -303,6 +307,7 @@ class WebBindingMixin:
                 role_key = self._web_role_key(f"channel:{platform}", "", role_id)
                 by_key[role_key] = {
                     "request_id": request_id,
+                    "submission_version": request_id,
                     "binding_type": "channel",
                     "platform": platform,
                     "role_id": self._encrypt_data(role_id),
@@ -343,6 +348,7 @@ class WebBindingMixin:
                     role_key = self._web_role_key(account, game_id, role_id)
                     by_key[role_key] = {
                         "request_id": request_id,
+                        "submission_version": request_id,
                         "account": self._encrypt_data(account),
                         "game_id": game_id,
                         "role_id": self._encrypt_data(role_id),
@@ -356,6 +362,11 @@ class WebBindingMixin:
                     staged += 1
         if staged == 0:
             raise ValueError("没有可用的角色数据")
+        if item.get("lease_token"):
+            encrypted = self._encrypt_data(item["lease_token"])
+            for row in by_key.values():
+                if row.get("request_id") == request_id:
+                    row["ack_pending"] = encrypted
         self._write_web_pending(qq, list(by_key.values()))
         return staged
 
@@ -381,17 +392,20 @@ class WebBindingMixin:
         lease_token: str,
         status: str,
         error: str | None = None,
-    ) -> None:
-        await self._portal_request(
+    ) -> dict[str, Any] | None:
+        response = await self._portal_request(
             "POST",
             "ack",
             json_body={
                 "request_id": request_id,
+                "submission_version": request_id,
                 "lease_token": lease_token,
                 "status": status,
                 "error": error,
             },
         )
+
+        return response
 
     async def _report_web_result(
         self,
@@ -409,6 +423,7 @@ class WebBindingMixin:
             "result",
             json_body={
                 "request_id": request_id,
+                "submission_version": request_id,
                 "created_at": int(created_at or 0) or None,
                 "status": status,
                 "result": result,
@@ -574,6 +589,51 @@ class WebBindingMixin:
             "errors": list(dict.fromkeys(errors))[:10],
         }
 
+    async def _finish_web_ack(self, qq: str, request_id: str, token: str) -> bool:
+        # 暂存先于确认落盘。超时或进程重启时用同一租约重试，未确认前禁止消费。
+        ack = await self._ack_portal(request_id, token, "imported")
+        if not ack or not (ack.get("ok") or ack.get("stale")):
+            return False
+        rows = self._load_web_pending(qq)
+        matching = {
+            row["role_key"]: row
+            for row in rows
+            if row.get("request_id") == request_id
+            and row.get("ack_pending")
+            and self._decrypt_data(row["ack_pending"]) == token
+        }
+        if not matching:
+            return False
+        if ack.get("stale"):
+            self._remove_web_pending(qq, matching)
+            return False
+        for row in matching.values():
+            row.pop("ack_pending")
+        self._write_web_pending(qq, rows)
+        return True
+
+    async def _retry_web_acks(self) -> int:
+        count = 0
+        for path in self._get_web_pending_dir().glob("*.json"):
+            if not QQ_RE.fullmatch(path.stem):
+                continue
+            try:
+                if b'"ack_pending"' not in path.read_bytes():
+                    continue
+                pending = {
+                    row["request_id"]: row["ack_pending"]
+                    for row in self._load_web_pending(path.stem)
+                    if row.get("ack_pending")
+                }
+                for version, token in pending.items():
+                    if await self._finish_web_ack(
+                        path.stem, version, self._decrypt_data(token)
+                    ):
+                        count += 1
+            except (OSError, ValueError, KeyError):
+                logger.warning("重试暂存申请确认失败，保留至下轮")
+        return count
+
     async def sync_web_bindings(self) -> int:
         if not self.headers:
             return 0
@@ -585,13 +645,11 @@ class WebBindingMixin:
         if lock.locked():
             return 0
         async with lock:
+            staged_requests = await self._retry_web_acks()
             payload = await self._portal_request("GET", "pending")
-            if not payload:
-                return 0
-            items = payload.get("items", [])
+            items = (payload or {}).get("items", [])
             if not isinstance(items, list):
-                return 0
-            staged_requests = 0
+                return staged_requests
             for item in items:
                 if not isinstance(item, dict):
                     continue
@@ -599,9 +657,6 @@ class WebBindingMixin:
                 lease_token = str(item.get("lease_token", ""))
                 try:
                     staged = self._stage_web_item(item)
-                    await self._ack_portal(request_id, lease_token, "imported")
-                    staged_requests += 1
-                    logger.info(f"已接收网页绑定申请 {request_id}，共 {staged} 个角色")
                 except Exception as exc:
                     logger.warning(f"网页绑定申请 {request_id} 暂存失败: {exc}")
                     records = []
@@ -642,6 +697,17 @@ class WebBindingMixin:
                         int(item.get("created_at", 0) or 0),
                     )
                     await self._ack_portal(request_id, lease_token, "failed", str(exc))
+                    continue
+                try:
+                    if not await self._finish_web_ack(
+                        str(item["qq"]), request_id, lease_token
+                    ):
+                        continue
+                except (OSError, ValueError, KeyError):
+                    logger.warning("暂存申请确认失败，保留至下轮")
+                    continue
+                staged_requests += 1
+                logger.info(f"已接收网页绑定申请，共 {staged} 个角色")
             return staged_requests
 
     async def auto_sign_web_bindings(self) -> int:
@@ -665,7 +731,8 @@ class WebBindingMixin:
             due = [
                 record
                 for record in self._load_web_pending(qq)
-                if record.get("sign_mode") in {"auto", "instant"}
+                if not record.get("ack_pending")
+                and record.get("sign_mode") in {"auto", "instant"}
                 and int(record.get("auto_sign_at", 0) or 0) <= now
                 and int(record.get("auto_attempted_at", 0) or 0) <= 0
             ]
@@ -680,7 +747,8 @@ class WebBindingMixin:
                 due = [
                     record
                     for record in self._load_web_pending(qq)
-                    if record.get("sign_mode") in {"auto", "instant"}
+                    if not record.get("ack_pending")
+                    and record.get("sign_mode") in {"auto", "instant"}
                     and int(record.get("auto_sign_at", 0) or 0) <= now
                     and int(record.get("auto_attempted_at", 0) or 0) <= 0
                 ]
@@ -1003,7 +1071,8 @@ class WebBindingMixin:
         data = read_binding_document(self._get_user_file(sender_key)) or {}
         users = data.setdefault("users", [])
         local_keys = {
-            identity for user in users
+            identity
+            for user in users
             if (identity := self._role_identity_from_user(user)) is not None
         }
         owner_index = self._build_role_owner_index() if candidates else {}
@@ -1035,7 +1104,10 @@ class WebBindingMixin:
                 continue
             if self._staged_identity(record) in local_keys:
                 confirmed[role_key] = record
-            elif outcomes[role_key]["state"] == "duplicate" and role_key not in candidates:
+            elif (
+                outcomes[role_key]["state"] == "duplicate"
+                and role_key not in candidates
+            ):
                 message = "绑定记录已变更，请重新签到导入"
                 errors.append(message)
                 outcomes[role_key] = {"state": "failed", "message": message}
@@ -1148,7 +1220,11 @@ class WebBindingMixin:
             except Exception as exc:
                 logger.warning(f"领取活动礼包失败: {exc}")
 
-        results = [(originals[id(user)], user) for user in signing_users if id(user) in originals]
+        results = [
+            (originals[id(user)], user)
+            for user in signing_users
+            if id(user) in originals
+        ]
         if not commit_sign_results(self, sender_key, revision, results):
             raise RuntimeError("写入签到结果失败")
         return success_count, already_claimed_count, failed_count, details
@@ -1199,7 +1275,9 @@ class WebBindingMixin:
         async with lock:
             cooldowns[sender_key] = now
             await self.sync_web_bindings()
-            staged = self._load_web_pending(qq)
+            staged = [
+                row for row in self._load_web_pending(qq) if not row.get("ack_pending")
+            ]
             try:
                 (
                     users,
