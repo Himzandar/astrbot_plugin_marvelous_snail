@@ -7,7 +7,6 @@ from datetime import datetime
 from functools import partial
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
-from urllib.parse import urlsplit
 
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent, MessageChain
@@ -814,23 +813,9 @@ class AccountFeatureMixin(AccountFeatureBase):
         Returns:
             None
         """
-        binding_help = "官服、渠道服绑定：请向管理员获取绑定网页地址。"
-        binding_url = str(self.config.get("web_portal_binding_url", "") or "").strip()
-        try:
-            parsed_url = urlsplit(binding_url)
-            if (
-                parsed_url.scheme in {"http", "https"}
-                and parsed_url.hostname
-                and parsed_url.username is None
-                and parsed_url.password is None
-                and not any(character.isspace() for character in binding_url)
-            ):
-                binding_help = f"官服、渠道服绑定：{binding_url}"
-        except ValueError:
-            pass
         lines = [
             "【最强蜗牛群聊帮助】",
-            binding_help,
+            "官服、渠道服绑定：https://www.xiyujing.com/snail/",
             "按网页提示提交自己的角色资料，手机号和角色 ID 请在网页填写。",
             "",
             "签到 — 用绑定时的 QQ 发这条，处理自己的绑定并签到。网页已显示签到成功就不用重发。",
@@ -1170,7 +1155,7 @@ class AccountFeatureMixin(AccountFeatureBase):
                                         failed_count += 1
                                         failed_account_count += 1
 
-                                    # 周五同步领取活动礼包
+                                    # 周五保留原活动礼包；充值中心赠礼随每次角色签到领取。
                                     gift_summary = None
                                     if datetime.now().weekday() == 4:
                                         try:
@@ -1217,11 +1202,18 @@ class AccountFeatureMixin(AccountFeatureBase):
                                                 "failed_reasons": ["返回数据异常"],
                                                 "has_claim_attempt": False,
                                             }
-
-                                        if gift_summary.get("has_claim_attempt", False):
-                                            await asyncio.sleep(
-                                                max(3, random.uniform(3, 15))
-                                            )
+                                    center_summary = await self._claim_center_gifts_for_user(
+                                        user
+                                    )
+                                    gift_summary = self._merge_gift_summaries(
+                                        gift_summary, center_summary
+                                    )
+                                    if isinstance(gift_summary, dict) and gift_summary.get(
+                                        "has_claim_attempt", False
+                                    ):
+                                        await asyncio.sleep(
+                                            max(3, random.uniform(3, 15))
+                                        )
                                     elif sign_state == "success":
                                         await asyncio.sleep(
                                             max(3, random.uniform(3, 15))

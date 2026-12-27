@@ -11,6 +11,9 @@ from typing import Any, cast
 
 from astrbot.api import logger
 
+from .center_api import CenterError
+from .center_gifts import authorization_active
+
 from .sign_in import (
     CHANNEL_PLATFORM_NAMES,
     binds_account,
@@ -126,6 +129,11 @@ def _plain_text(value: Any, fallback: str = "") -> str:
     """返回记录里的原始文本，供已登录管理员查看完整信息。"""
     text = str(value or "").strip()
     return text or fallback
+
+
+def _center_authorized(record: dict[str, Any]) -> bool:
+    """只判断角色授权是否仍在有效期内，不返回凭据密文。"""
+    return bool(authorization_active(record))
 
 
 def _normalize_text(
@@ -992,6 +1000,8 @@ class SnailAdminPageService:
             record["account"] = self.plugin._encrypt_data(account)
             record["role_id"] = self.plugin._encrypt_data(role_id)
             record["game_id"] = game_id
+            record.pop("center_authorization", None)
+            record.pop("center_authorization_expires_at", None)
             record["sign_status"] = self.plugin._build_sign_status(
                 "pending", "绑定信息已更新，等待重新签到"
             )
@@ -1197,16 +1207,47 @@ class SnailAdminPageService:
             state, message = self.plugin._format_sign_result_message(sign_result)
             self.plugin._set_user_sign_status(record, state, message)
 
+            activity_summary = None
             try:
-                gift_summary = await self.plugin._claim_activity_gifts_for_role(
+                activity_summary = await self.plugin._claim_activity_gifts_for_role(
                     current_game_id, role_id
                 )
             except Exception as exc:
                 logger.warning("管理页领取活动礼包失败：QQ %s %s", qq, exc)
-                gift_summary = {}
-            if isinstance(gift_summary, dict) and gift_summary.get("success_count"):
-                gift_claimed = True
-                gift_message = "领取活动礼包成功"
+            center_summary = await self.plugin._claim_center_gifts_for_user(record)
+            gift_summary = self.plugin._merge_gift_summaries(
+                activity_summary, center_summary
+            )
+            if isinstance(gift_summary, dict):
+                success_count = int(gift_summary.get("success_count", 0) or 0)
+                failed_count = int(gift_summary.get("failed_count", 0) or 0)
+                claimed_names = "、".join(
+                    str(name)
+                    for name in gift_summary.get("claimed_gifts", [])
+                    if str(name)
+                )
+                failed_reasons = "；".join(
+                    str(reason)
+                    for reason in gift_summary.get("failed_reasons", [])
+                    if str(reason)
+                )
+                if success_count:
+                    gift_claimed = True
+                    gift_message = f"礼包已领取 {success_count} 项"
+                    if claimed_names:
+                        gift_message += f"（{claimed_names}）"
+                    if failed_count:
+                        gift_message += f"；另有 {failed_count} 项失败"
+                        if failed_reasons:
+                            gift_message += f"（{failed_reasons}）"
+                elif failed_count:
+                    gift_message = f"礼包领取失败 {failed_count} 项"
+                    if failed_reasons:
+                        gift_message += f"（{failed_reasons}）"
+                elif gift_summary.get("skipped"):
+                    gift_message = str(
+                        gift_summary.get("skip_reason") or "本次未执行礼包领取"
+                    )
             platform = ""
 
         save_sign_result()
@@ -1265,6 +1306,7 @@ class SnailAdminPageService:
                 "state": state,
                 "message": message,
                 "updated_at": updated_at,
+                "center_authorized": False,
             }
 
         try:
@@ -1284,6 +1326,7 @@ class SnailAdminPageService:
             "state": state,
             "message": message,
             "updated_at": updated_at,
+            "center_authorized": _center_authorized(record),
         }
 
     def _ensure_mutation_allowed(self) -> None:
@@ -1539,6 +1582,7 @@ class SnailAdminPageService:
                         "state": "invalid",
                         "message": "角色记录格式异常",
                         "updated_at": 0,
+                        "center_authorized": False,
                     }
                 )
                 continue
@@ -1574,6 +1618,7 @@ class SnailAdminPageService:
                         "state": state,
                         "message": _plain_text(message),
                         "updated_at": updated_at,
+                        "center_authorized": False,
                     }
                 )
                 continue
@@ -1601,6 +1646,7 @@ class SnailAdminPageService:
                         "state": state,
                         "message": _plain_text(message),
                         "updated_at": updated_at,
+                        "center_authorized": _center_authorized(record),
                     }
                 )
                 continue
@@ -1618,6 +1664,7 @@ class SnailAdminPageService:
                     "state": state,
                     "message": _plain_text(message),
                     "updated_at": updated_at,
+                    "center_authorized": _center_authorized(record),
                 }
             )
 
@@ -1947,6 +1994,12 @@ class SnailAdminPageController:
                 "Import pending website binding requests for sign-in service",
             ),
             (
+                "/admin/signin/center",
+                self.page_center_gifts,
+                ["POST"],
+                "Manage authorized free gifts from the official center",
+            ),
+            (
                 "/admin/signin/gift/update",
                 self.page_signin_gift_update,
                 ["POST"],
@@ -2138,6 +2191,19 @@ class SnailAdminPageController:
         if callable(configure):
             await configure()
         return self._jsonify({"ok": True, "data": data})
+
+    async def page_center_gifts(self):
+        payload = await self._json_body()
+        action = payload.get("action")
+        if action not in ("status", "save", "remove"):
+            raise ValueError("未知赠礼操作")
+        try:
+            result = await self.service.plugin.center_gifts.handle(
+                payload.get("qq"), action, payload.get("token", "")
+            )
+        except CenterError as exc:
+            raise ValueError(str(exc)) from None
+        return self._jsonify({"ok": True, "data": result})
 
     async def page_signin_gift_update(self):
         payload = await self._json_body()

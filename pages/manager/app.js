@@ -152,6 +152,10 @@ const els = {
   strategyCancelBtn: document.getElementById("strategyCancelBtn"),
   strategySubmitBtn: document.getElementById("strategySubmitBtn"),
   signinGiftForm: document.getElementById("signinGiftForm"),
+  centerForm: document.getElementById("centerForm"),
+  centerQQ: document.getElementById("centerQQ"),
+  centerToken: document.getElementById("centerToken"),
+  centerResult: document.getElementById("centerResult"),
   signinGiftMode: document.getElementById("signinGiftMode"),
   signinGiftPill: document.getElementById("signinGiftPill"),
   signinGiftHint: document.getElementById("signinGiftHint"),
@@ -478,6 +482,7 @@ function updateMutationControls() {
   const locked = isMutationLocked();
   const signing = Boolean(state.signing);
   const busy = !state.bootstrap || state.mutating || signing;
+  for (const field of els.centerForm.elements) field.disabled = busy;
   els.syncBtn.disabled = !state.bootstrap || state.syncing;
   els.attentionShortcut.disabled = !state.bootstrap;
   els.authorSearch.disabled = !state.bootstrap;
@@ -1000,6 +1005,39 @@ async function deleteStrategyPush(item) {
   }
 }
 
+async function manageCenter(event) {
+  event.preventDefault();
+  if (!state.bootstrap || state.mutating) return;
+  const action = event.submitter?.dataset.center || "status";
+  const qq = els.centerQQ.value;
+  if (action === "remove") {
+    if (!await openConfirmDialog({
+      title: "清除授权",
+      message: "清除该 QQ 绑定角色中保存的充值中心授权？原有签到绑定和签到状态会保留。",
+      confirmLabel: "清除授权",
+    })) return;
+    if (state.mutating || qq !== els.centerQQ.value) return;
+  }
+  const body = {qq, action};
+  if (action === "save") body.token = els.centerToken.value.trim();
+  els.centerToken.value = "";
+  state.mutating = true;
+  updateMutationControls();
+  els.centerResult.hidden = false;
+  els.centerResult.textContent = "处理中…";
+  try {
+    const data = await apiPost("admin/signin/center", body);
+    if (qq !== els.centerQQ.value) return;
+    const info = data.roles ? "已授权 " + data.roles + " 个角色" : "暂未授权";
+    els.centerResult.textContent = [info, data.message].filter(Boolean).join("\n");
+  } catch (error) {
+    if (qq === els.centerQQ.value) els.centerResult.textContent = normalizeError(error);
+  } finally {
+    state.mutating = false;
+    updateMutationControls();
+  }
+}
+
 function setSigninGiftHint(message) {
   els.signinGiftHint.textContent = message || "";
   els.signinGiftHint.hidden = !message;
@@ -1427,10 +1465,13 @@ async function signRoleBinding(qq, item, button) {
   try {
     const result = await apiPost("admin/binding/sign", { qq, index });
     const stateLabel = SIGN_STATE_TEXT[String(result?.state || "").toLowerCase()];
+    const signMessage = result?.message || (result?.state === "success" || result?.state === "already_claimed" ? stateLabel || "签到完成" : "签到失败");
+    const giftMessage = String(result?.gift_message || "").trim();
+    const toastMessage = [signMessage, giftMessage].filter(Boolean).join("；");
     if (result?.state === "success" || result?.state === "already_claimed") {
-      showToast(`${label}：${result?.message || stateLabel || "签到完成"}`);
+      showToast(`${label}：${toastMessage}`);
     } else {
-      showToast(`${label}：${result?.message || "签到失败"}`, "error");
+      showToast(`${label}：${toastMessage}`, "error");
     }
     await loadBootstrap();
     await openUserDrawer(qq);
@@ -2467,7 +2508,14 @@ function buildRoleCard(item, qq) {
   card.dataset.roleIndex = String(item.index ?? "");
   const top = createElement("div", "role-top");
   top.appendChild(createElement("span", "role-name", item.info || "未知角色"));
-  top.appendChild(createStatusBadge(stateKey));
+  const badges = createElement("div", "role-badges");
+  badges.appendChild(createStatusBadge(stateKey));
+  if (item.center_authorized) {
+    const authBadge = createElement("span", "role-auth-badge", "赠礼已授权");
+    authBadge.title = "该角色已保存充值中心 Authorization，签到后将自动领取免费赠礼";
+    badges.appendChild(authBadge);
+  }
+  top.appendChild(badges);
   card.appendChild(top);
 
   const meta = createElement("div", "role-meta");
@@ -2703,6 +2751,11 @@ function bindEvents() {
   });
   els.addSigninTargetBtn.addEventListener("click", () => {
     openSigninPushEditor("create");
+  });
+  els.centerForm.addEventListener("submit", manageCenter);
+  els.centerQQ.addEventListener("input", () => {
+    els.centerToken.value = "";
+    els.centerResult.hidden = true;
   });
   els.signinGiftForm.addEventListener("submit", (event) => {
     void saveSigninGiftSettings(event);

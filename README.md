@@ -1,4 +1,4 @@
-![最强蜗牛插件](logo.png)
+![image](https://count.getloli.com/@astrbot_plugin_marvelous_snail?name=astrbot_plugin_marvelous_snail&theme=minecraft&padding=6&offset=0&align=top&scale=1&pixelated=1&darkmode=auto)
 
 # 🐌 最强蜗牛插件
 
@@ -8,7 +8,24 @@
 
 ---
 
-v1.16.14 修复并发签到、网页绑定导入和注销导致的本地绑定覆盖问题，已有绑定数据可直接使用。
+v1.19.2 将充值中心免费赠礼并入原有角色签到，并在角色明细显示授权标记。授权随角色绑定记录加密保存，不新增指令或独立领奖任务；授权保存 27 天后自动清除。
+
+## 充值中心免费赠礼
+
+1. 在[官方充值中心](https://pay.qingcigame.com/pay?officialSettingId=2)登录本人账号，确认游戏角色已绑定到对应 QQ。仅在可信的本机或 HTTPS 管理环境操作。登录令牌具有账号权限，不要发给机器人、群聊或他人。
+2. 在本人手机 Alook 浏览器中打开充值中心，通过内置 Eruda 或 vConsole 查看官网角色/活动请求的 `Authorization`；也可在本人浏览器开发者工具的「网络」查看。仅取本次登录的令牌。在 AstrBot 插件管理页打开「签到服务 → 礼包领取 → 充值中心赠礼授权」，填写 QQ 号和令牌，点击「验证并保存」。不需要填写密码。授权只覆盖该 QQ 现有绑定与官网角色列表的交集，按游戏和角色 ID 匹配。
+3. 保存的 `center_authorization` 与角色的手机号、角色 ID 等信息一起加密存放在 `users/<QQ>.json` 原记录中，并记录 `center_authorization_expires_at`（保存时间 + 27 天），不再建立独立授权文件。`Authorization` 对应的区服和系统信息以充值中心为准。多个 QQ/账号各自授权。
+4. 每次角色执行原有签到（每日自动签到、QQ/网页手动签到、管理页单角色签到）时，先在原逻辑完成签到和周五活动礼包领取；随后若该角色记录中有仍在 27 天有效期内的 `center_authorization`，直接领取当前可领的签到赠礼、每日赠礼和分享有礼。三项结果合并进原签到汇总；管理页「角色明细」单角色签到的提示会同时显示礼包领取数量、已领礼包名称及失败原因。不单独新增 QQ 指令、08:25 任务或自动领取开关。礼包策略「全部可领取礼包」时生效，设为「不自动领取」时跳过。
+5. 插件启动时和每小时第 5 分钟清理到期授权：删除 `center_authorization` 与到期字段，保留签到绑定、签到状态与其它字段。升级前已保存但没有到期字段的旧授权，会在首次清理时补记为当前时间 + 27 天。领取前也会检查到期时间，过期记录不再向官网发起请求。
+6. 「查询授权」只显示当前 QQ 仍有效的已授权角色数量。「清除授权」只移除各角色记录里的 `center_authorization` 和到期字段，保留签到绑定、签到状态与其它字段。管理页修改角色身份（账号、区服、角色 ID）时自动清除该角色旧授权。重新授权请再次验证并保存。
+
+管理页打开 QQ 的「角色明细」时，已保存 `center_authorization` 的角色会显示「赠礼已授权」徽标；接口仅返回布尔值 `center_authorized`，不返回授权明文或密文。
+
+网页端：XiYuJing 蜗牛绑定网站的「充值中心礼包」页填写 QQ 和 `Authorization` 后，门户加密暂存请求，M4 插件验证令牌并把授权写入该 QQ 下令牌有权限的全部已绑定官服/光子服角色；随后立即对每个匹配角色执行一次充值中心免费赠礼领取（签到赠礼、每日赠礼、分享有礼），只处理赠礼，不执行签到。门户保存成功后清除临时令牌，角色明细可看到各角色本次领取结果；之后这些角色每次完成原签到时仍会自动领取。管理页与网页写入同一个 `center_authorization` 字段，并同样受 27 天有效期约束。管理页角色明细的「赠礼已授权」徽标不会显示已过期记录。
+
+签到赠礼按活动商品 ID 每期一次。每日赠礼和分享有礼按北京时间 05:00 划分领取日，并以官网剩余次数为准。05:00 取自本期活动起止时刻，跨日刷新规则尚未实测。活动未开放或价格、限领类型不符合预期就跳过。分享有礼仅请求免费奖励，不发送分享消息。不会下单、支付或消耗积分。领取成功后复查库存，库存尚未更新时不会重发。官网受理状态无法直接证明游戏内到账。
+
+官服已进行单角色实测。光子服仅验证了活动解析和模拟请求，暂不支持渠道服。登录令牌由插件现有密钥加密保存。请妥善保管插件数据和密钥，避免将其写入发布包。
 
 ## ✨ 功能特性
 
@@ -197,10 +214,10 @@ send_code
 
 ### 绑定账号
 
-官服和渠道服均推荐使用管理员提供的绑定网页，在网页内提交个人资料。官服的旧版聊天绑定命令如下。
+官服和渠道服均推荐使用[绑定网页](https://www.xiyujing.com/snail/)，在网页内提交个人资料。官服的旧版聊天绑定命令如下。
 
 ```text
-绑定账号 <手机号>
+绑定账号 13800138000
 ```
 
 交互流程：
@@ -322,6 +339,7 @@ GET  /admin/user?qq=<QQ>
 GET  /admin/strategy/author/articles?name=<作者>&limit=<数量>
 POST /admin/signin/sync
 POST /admin/signin/gift/update
+POST /admin/signin/center  (status / save / remove)
 POST /admin/signin/notification/settings
 POST /admin/signin/notification/add
 POST /admin/signin/notification/update
@@ -371,7 +389,7 @@ data/plugin_data/astrbot_plugin_marvelous_snail/
 - **push_datas/sign.json**：保存定时签到汇总推送的群聊或私聊目标
 - **settings/signin.json**：保存礼包领取策略、通知开关、奖励图片开关与汇总明细模式
 - **web_pending/用户ID.json**：网页绑定提交后的加密暂存队列
-- **users/用户ID.json**：保存当前用户绑定的加密账号信息
+- **users/用户ID.json**：保存当前用户绑定的加密账号信息；每个角色的 `center_authorization` 也加密保存在对应角色记录中
 
 ---
 
@@ -387,6 +405,7 @@ data/plugin_data/astrbot_plugin_marvelous_snail/
 
 - 手机号
 - 角色 ID
+- 充值中心登录令牌（`center_authorization`）
 
 派生后的 Fernet 实例会按密钥缓存，避免每次加解密重复执行 PBKDF2；密文格式与旧数据保持兼容。
 
@@ -449,8 +468,7 @@ data/plugin_data/astrbot_plugin_marvelous_snail/web_pending/
 
 | 配置项 | 说明 |
 | --- | --- |
-| `web_portal_url` | 网页服务地址，例如 `https://portal.example.com` |
-| `web_portal_binding_url` | 可选。填写用户可访问的完整绑定页面地址，供群聊帮助显示 |
+| `web_portal_url` | 网页服务地址，例如 `https://xiyujing.com/snail` |
 | `web_portal_sync_token` | 必须与门户 `SNAIL_PORTAL_SYNC_TOKEN` 完全一致 |
 | `web_auto_sign_delay_seconds` | 仅用于兼容旧版 `auto` 模式；新版 `instant` 模式立即执行，默认 `300`，允许 `60～1500` |
 

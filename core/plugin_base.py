@@ -24,6 +24,7 @@ from astrbot.core.utils.astrbot_path import (
     get_astrbot_temp_path,
 )
 
+from .center_gifts import CHINA, CenterGifts
 from .parse import Parse
 from .public_strategy import public_key
 from .sign_in import (
@@ -80,6 +81,7 @@ class MarvelousSnailPluginBase(Star):
             "last_finished_at": None,
         }
         self._auto_sign_lock = asyncio.Lock()
+        self.center_gifts = CenterGifts(self)
 
     @staticmethod
     async def _deny_non_admin(event: AstrMessageEvent) -> bool:
@@ -162,6 +164,27 @@ class MarvelousSnailPluginBase(Star):
 
         self.scheduler.remove_all_jobs()
         await self.configure_strategy_job()
+        try:
+            cleanup_result = await self.center_gifts.cleanup_expired()
+            if cleanup_result.get("removed") or cleanup_result.get("extended"):
+                logger.info(
+                    "充值中心授权启动清理：移除过期 %s 个，补记到期时间 %s 个"
+                    % (
+                        cleanup_result.get("removed", 0),
+                        cleanup_result.get("extended", 0),
+                    )
+                )
+        except Exception as exc:
+            logger.warning("充值中心授权启动清理失败: %s", type(exc).__name__)
+        self.scheduler.add_job(
+            self.center_gifts.cleanup_expired,
+            trigger=CronTrigger(minute=5, timezone=CHINA),
+            id="center_gifts_expiry_job",
+            max_instances=1,
+            coalesce=True,
+            misfire_grace_time=CRON_MISFIRE_GRACE_SECONDS,
+        )
+        logger.info("充值中心授权清理任务已注册，每小时第 5 分钟检查一次")
 
         if self.headers:
             await self._start_auto_job(
@@ -1590,6 +1613,82 @@ class MarvelousSnailPluginBase(Star):
             f"{self._format_channel_role_info(platform, role_name)} -> {message}"
         )
         return False
+
+    @staticmethod
+    def _merge_gift_summaries(*summaries: Any) -> dict[str, Any] | None:
+        """合并原活动礼包与充值中心赠礼的领取汇总。"""
+        parts = [item for item in summaries if isinstance(item, dict)]
+        if not parts:
+            return None
+
+        def unique(field: str) -> list[str]:
+            values: list[str] = []
+            for part in parts:
+                raw = part.get(field, [])
+                if not isinstance(raw, list):
+                    continue
+                for value in raw:
+                    text = str(value).strip()
+                    if text and text not in values:
+                        values.append(text)
+            return values
+
+        skipped = all(bool(part.get("skipped", False)) for part in parts)
+        reasons = [
+            str(part.get("skip_reason", "")).strip()
+            for part in parts
+            if str(part.get("skip_reason", "")).strip()
+        ]
+        return {
+            "success_count": sum(
+                max(0, int(part.get("success_count", 0) or 0)) for part in parts
+            ),
+            "failed_count": sum(
+                max(0, int(part.get("failed_count", 0) or 0)) for part in parts
+            ),
+            "messages": unique("messages"),
+            "claimed_gifts": unique("claimed_gifts"),
+            "failed_gifts": unique("failed_gifts"),
+            "failed_reasons": unique("failed_reasons"),
+            "has_claim_attempt": any(
+                bool(part.get("has_claim_attempt", False)) for part in parts
+            ),
+            "skipped": skipped,
+            "skip_reason": reasons[0] if skipped and reasons else "",
+        }
+
+    async def _claim_center_gifts_for_user(
+        self, user: dict[str, Any]
+    ) -> dict[str, Any] | None:
+        """在角色原签到完成后读取该角色授权并领取充值中心赠礼。"""
+        try:
+            return await asyncio.wait_for(
+                self.center_gifts.claim_for_user(user), timeout=60
+            )
+        except TimeoutError:
+            logger.warning("充值中心赠礼领取超时")
+            return {
+                "success_count": 0,
+                "failed_count": 1,
+                "messages": ["充值中心赠礼领取超时"],
+                "claimed_gifts": [],
+                "failed_gifts": ["充值中心赠礼"],
+                "failed_reasons": ["领取超时"],
+                "has_claim_attempt": True,
+                "skipped": False,
+            }
+        except Exception as exc:
+            logger.warning("充值中心赠礼领取异常: %s", type(exc).__name__)
+            return {
+                "success_count": 0,
+                "failed_count": 1,
+                "messages": ["充值中心赠礼领取异常"],
+                "claimed_gifts": [],
+                "failed_gifts": ["充值中心赠礼"],
+                "failed_reasons": ["领取异常"],
+                "has_claim_attempt": True,
+                "skipped": False,
+            }
 
     async def _claim_activity_gifts_for_role(
         self, game_id: str, role_id: str

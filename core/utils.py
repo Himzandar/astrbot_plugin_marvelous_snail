@@ -324,7 +324,7 @@ def convert_to_query_bytes(data, account, page_id=1):
     """将输入字典转换为类似示例的 URL 查询字节串
     Args:
         data: 原始数据字典
-        account: 外部传入的手机号
+        account: 外部传入的手机号（示例中固定为 "1234567890"）
         page_id: 固定页号，默认为 1
     Returns:
         bytes 类型的查询字符串

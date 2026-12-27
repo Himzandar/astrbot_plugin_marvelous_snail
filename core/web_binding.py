@@ -13,6 +13,7 @@ import aiohttp
 from astrbot.api import logger
 from astrbot.api.event import AstrMessageEvent
 
+from .center_api import CenterError
 from .sign_in import (
     CHANNEL_PLATFORM_NAMES,
     CHANNEL_SIGN_PENDING_MESSAGE,
@@ -121,6 +122,7 @@ class WebBindingMixin:
         endpoint: str,
         *,
         json_body: dict[str, Any] | None = None,
+        quiet_not_found: bool = False,
     ) -> dict[str, Any] | None:
         portal = self._get_portal_settings()
         if portal is None:
@@ -145,6 +147,8 @@ class WebBindingMixin:
                     body = await response.text()
                     if endpoint == "ack" and response.status == 409:
                         return {"ok": False, "stale": True}
+                    if quiet_not_found and response.status == 404:
+                        return None
                     if response.status >= 400:
                         logger.warning(
                             f"网页绑定接口 {endpoint} 返回 HTTP {response.status}: "
@@ -634,6 +638,91 @@ class WebBindingMixin:
                 logger.warning("重试暂存申请确认失败，保留至下轮")
         return count
 
+    async def sync_center_auth_requests(self) -> int:
+        """处理门户转来的网页充值中心授权匹配/保存请求。"""
+        if self._get_portal_settings() is None:
+            return 0
+        payload = await self._portal_request(
+            "GET", "center-auth/pending", quiet_not_found=True
+        )
+        items = (payload or {}).get("items", [])
+        if not isinstance(items, list):
+            return 0
+        handled = 0
+        for item in items:
+            if not isinstance(item, dict):
+                continue
+            request_id = str(item.get("request_id", ""))
+            lease_token = str(item.get("lease_token", ""))
+            action = str(item.get("action", ""))
+            qq = str(item.get("qq", ""))
+            token = str(item.get("authorization", ""))
+            result_roles: list[dict[str, Any]] = []
+            try:
+                if action == "authorize":
+                    result_roles = await self.center_gifts.authorize_and_claim(
+                        qq, token
+                    )
+                    if not result_roles:
+                        raise CenterError(
+                            "未找到已绑定到该 QQ 的官服或光子服角色，请先完成签到绑定"
+                        )
+                    status = "saved"
+                    message = (
+                        f"授权已保存到 {len(result_roles)} 个匹配角色，"
+                        "并已执行一次充值中心赠礼领取"
+                    )
+                elif action == "match":
+                    result_roles = await self.center_gifts.match_roles(qq, token)
+                    if not result_roles:
+                        raise CenterError(
+                            "未找到已绑定到该 QQ 的官服或光子服角色，请先完成签到绑定"
+                        )
+                    status = "roles_ready"
+                    message = f"已匹配到 {len(result_roles)} 个已绑定角色，请选择要保存授权的角色"
+                elif action == "save":
+                    selected = (
+                        item.get("selected")
+                        if isinstance(item.get("selected"), dict)
+                        else {}
+                    )
+                    result = await self.center_gifts.save_for_role(
+                        qq,
+                        token,
+                        str(selected.get("game_id", "")),
+                        str(selected.get("role_id", "")),
+                    )
+                    status = "saved"
+                    message = str(result.get("message", "授权已保存"))
+                else:
+                    raise CenterError("未知的充值中心授权操作")
+            except CenterError as exc:
+                status = "failed"
+                result_roles = []
+                message = str(exc)
+            except asyncio.CancelledError:
+                raise
+            except Exception as exc:
+                logger.warning(
+                    "充值中心授权同步异常: %s", type(exc).__name__
+                )
+                status = "failed"
+                result_roles = []
+                message = "授权处理异常，请稍后重试"
+            await self._portal_request(
+                "POST",
+                "center-auth/result",
+                json_body={
+                    "request_id": request_id,
+                    "lease_token": lease_token,
+                    "status": status,
+                    "roles": result_roles,
+                    "message": message,
+                },
+            )
+            handled += 1
+        return handled
+
     async def sync_web_bindings(self) -> int:
         if not self.headers:
             return 0
@@ -646,6 +735,7 @@ class WebBindingMixin:
             return 0
         async with lock:
             staged_requests = await self._retry_web_acks()
+            await self.sync_center_auth_requests()
             payload = await self._portal_request("GET", "pending")
             items = (payload or {}).get("items", [])
             if not isinstance(items, list):
@@ -1211,14 +1301,22 @@ class WebBindingMixin:
                 failed_count += 1
                 details.append(f"{user['info']}：{sign_message or '签到失败'}")
 
+            activity_summary = None
             try:
-                gift_summary = await self._claim_activity_gifts_for_role(
+                activity_summary = await self._claim_activity_gifts_for_role(
                     current_game_id, role_id
                 )
-                if gift_summary.get("success_count", 0):
-                    details.append(f"{user['info']}：领取活动礼包成功")
             except Exception as exc:
                 logger.warning(f"领取活动礼包失败: {exc}")
+            center_summary = await self._claim_center_gifts_for_user(user)
+            gift_summary = self._merge_gift_summaries(
+                activity_summary, center_summary
+            )
+            if isinstance(gift_summary, dict):
+                if gift_summary.get("success_count", 0):
+                    details.append(f"{user['info']}：领取礼包成功")
+                if gift_summary.get("failed_count", 0):
+                    details.append(f"{user['info']}：礼包领取失败")
 
         results = [
             (originals[id(user)], user)

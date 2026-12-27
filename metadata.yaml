@@ -1,7 +1,9 @@
 name: astrbot_plugin_marvelous_snail
 display_name: 最强蜗牛🐌
 desc: 攻略推送、密令工具发送、账号绑定签到、礼包与通知配置、异常优先汇总与可视化双服务管理页
-version: v1.17.8
+version: v1.19.2
 author: Himzandar
 repo: https://github.com/Himzandar/astrbot_plugin_marvelous_snail
+views:
+  - manager
 astrbot_version: ">=4.29.4"

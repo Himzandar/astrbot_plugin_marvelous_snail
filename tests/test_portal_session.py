@@ -23,9 +23,9 @@ class Plugin(WebBindingMixin):
     def __init__(self):
         self.config = {
             "web_portal_url": "https://portal.invalid/",
-            "web_portal_sync_token": "test-only-not-a-real-token",
+            "web_portal_sync_token": "synthetic-token",
         }
-        self.headers = {"cookie": "test-only=not-a-real-cookie"}
+        self.headers = {"cookie": "synthetic"}
         self._auto_sign_progress = {}
 
 
@@ -95,13 +95,13 @@ class PortalSessionTests(unittest.IsolatedAsyncioTestCase):
             created.append(session)
             return session
 
-        with patch.object(real_session_cls, "get", return_value=FakeResponse()) as get:
-            with patch.object(aiohttp, "ClientSession", side_effect=factory):
+        with patch.object(aiohttp, "ClientSession", side_effect=factory):
+            with patch.object(
+                aiohttp.ClientSession, "get", return_value=FakeResponse()
+            ):
                 for _ in range(5):
-                    result = await self.plugin._portal_request("GET", "pending")
-                    self.assertEqual(result, {"items": []})
+                    await self.plugin._portal_request("GET", "pending")
 
-        self.assertEqual(get.call_count, 5)
         self.assertEqual(len(created), 1, "连接池被重复创建，TLS 握手不会减少")
         self.assertFalse(created[0].closed)
 

@@ -14,13 +14,7 @@
     "web_portal_url": {
         "description": "网页绑定服务地址",
         "type": "string",
-        "hint": "例如 https://portal.example.com",
-        "default": ""
-    },
-    "web_portal_binding_url": {
-        "description": "用户绑定页面地址",
-        "type": "string",
-        "hint": "选填。填写用户可访问的完整绑定页面地址，供群聊帮助显示。",
+        "hint": "例如 https://xiyujing.com/snail，末尾不要带斜杠",
         "default": ""
     },
     "web_portal_sync_token": {

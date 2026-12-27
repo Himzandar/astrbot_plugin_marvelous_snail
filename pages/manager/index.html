@@ -7,7 +7,7 @@
     <meta name="theme-color" content="#397453" />
     <title>最强蜗牛管理</title>
     <link rel="icon" href="data:," />
-    <link rel="stylesheet" href="./styles.css?v=1.17.4" />
+    <link rel="stylesheet" href="./styles.css?v=1.18.2" />
   </head>
   <body>
     <div class="page-shell">
@@ -244,14 +244,33 @@
                       <option value="all">全部可领取礼包</option>
                       <option value="none">不自动领取</option>
                     </select>
-                    <small>选择“全部”后，各签到入口会在执行时领取当前可领的活动礼包。</small>
+                    <small>选择“全部”后，各签到入口会在执行时领取当前可领的活动礼包；已保存充值中心授权的角色同时领取三项免费赠礼。</small>
                   </label>
                   <p class="form-hint" id="signinGiftHint" role="alert" hidden></p>
                   <div class="settings-actions">
                     <button class="button primary compact-button" id="saveSigninGiftBtn" type="submit">保存礼包策略</button>
                   </div>
                 </form>
-                <p class="panel-footnote">每日定时签到仍按原计划执行；此设置只决定是否领取礼包。</p>
+                <form class="settings-form center-form" id="centerForm" autocomplete="off">
+                  <strong>充值中心赠礼授权</strong>
+                  <small>令牌加密保存在匹配角色的原绑定记录中。该角色完成原签到后，会自动领取可领的签到赠礼、每日赠礼和分享有礼。</small>
+                  <label class="form-field" for="centerQQ">
+                    <span>已绑定的 QQ 号</span>
+                    <input id="centerQQ" inputmode="numeric" pattern="[0-9]{5,12}" maxlength="12" required placeholder="输入后查询授权状态" />
+                  </label>
+                  <label class="form-field" for="centerToken">
+                    <span>Authorization</span>
+                    <input id="centerToken" type="password" autocomplete="new-password" maxlength="4103" placeholder="仅新增或更新授权时填写" />
+                    <small>仅在可信管理页填写本人令牌。保存时按 QQ 当前绑定匹配官服和光子服角色；授权有效期 27 天，到期自动清除。仅领免费奖励，不发送分享消息。</small>
+                  </label>
+                  <div class="center-actions">
+                    <button type="submit" data-center="status" class="button compact-button">查询授权</button>
+                    <button type="submit" data-center="save" class="button primary compact-button">验证并保存</button>
+                    <button type="submit" data-center="remove" class="button compact-button">清除授权</button>
+                  </div>
+                  <output id="centerResult" aria-live="polite" hidden></output>
+                  <small>无独立开关和定时任务。是否领取赠礼由上方礼包策略决定；授权存在时随原签到自动领取。</small>
+                </form>
               </details>
               <details class="panel preferences">
                 <summary><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M4 17q2-3 2-8a6 6 0 0 1 12 0q0 5 2 8zM10 20q2 3 4 0"/></svg>签到通知<span id="notifySummary">读取中</span><span class="count-badge" id="signinTargetCount">0</span></summary>
@@ -523,7 +542,7 @@
           </label>
           <label class="form-field form-field-wide" for="strategyPushTarget">
             <span>群号或用户号 <em>*</em></span>
-            <input id="strategyPushTarget" name="target" type="text" autocomplete="off" maxlength="128" placeholder="填入群号或用户号" />
+            <input id="strategyPushTarget" name="target" type="text" autocomplete="off" maxlength="128" placeholder="例如：123456789" />
             <small>保存后会组合为“平台:会话类型:标识”，不能包含空白或冒号</small>
           </label>
         </div>
@@ -561,7 +580,7 @@
           </label>
           <label class="form-field form-field-wide" for="signinPushTarget">
             <span>群号或用户号 <em>*</em></span>
-            <input id="signinPushTarget" name="target" type="text" autocomplete="off" maxlength="128" placeholder="填入群号或用户号" required />
+            <input id="signinPushTarget" name="target" type="text" autocomplete="off" maxlength="128" placeholder="例如：123456789" required />
             <small>保存后会组合为“平台:会话类型:标识”，不能包含空白或冒号</small>
           </label>
         </div>
@@ -605,7 +624,6 @@
     </section>
 
     <div class="toast-layer" id="toastLayer" aria-live="polite" aria-atomic="true"></div>
-    <script type="module" src="./app.js?v=1.17.4"></script>
+<script type="module" src="./app.js?v=1.19.2"></script>
   </body>
 </html>
-

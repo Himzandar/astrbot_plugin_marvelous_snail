@@ -428,6 +428,28 @@ h1 { margin: 0; font-size: 24px; font-weight: 750; letter-spacing: -.025em; }
   margin: 0;
 }
 
+.center-form {
+  border-top: 1px solid var(--line);
+  padding-top: 16px;
+  font-size: 14px;
+}
+.center-form small { line-height: 1.6; color: var(--text-soft); }
+.center-actions:not([hidden]) {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(116px, 100%), 1fr));
+  gap: 8px;
+}
+.center-actions .button { padding-inline: 6px; }
+.center-actions [data-center="remove"] { color: var(--danger); }
+#centerResult {
+  white-space: pre-line;
+  line-height: 1.65;
+  background: var(--surface-muted);
+  padding: 10px 12px;
+  border-radius: 10px;
+  font-size: 13px;
+}
+
 .settings-actions {
   display: flex;
   justify-content: flex-end;
@@ -834,6 +856,38 @@ h1 { margin: 0; font-size: 24px; font-weight: 750; letter-spacing: -.025em; }
 }
 
 .status-badge::before {
+  width: 5px;
+  height: 5px;
+  border-radius: 50%;
+  background: currentColor;
+  content: "";
+}
+
+.role-badges {
+  display: flex;
+  flex: 0 1 auto;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
+  gap: 5px;
+}
+
+.role-auth-badge {
+  display: inline-flex;
+  width: fit-content;
+  align-items: center;
+  gap: 4px;
+  padding: 3px 8px;
+  border: 1px solid color-mix(in srgb, var(--accent) 24%, transparent);
+  border-radius: 999px;
+  color: var(--accent-strong);
+  background: var(--accent-soft);
+  font-size: 11px;
+  font-weight: 700;
+  white-space: nowrap;
+}
+
+.role-auth-badge::before {
   width: 5px;
   height: 5px;
   border-radius: 50%;
